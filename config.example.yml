@@ -1,0 +1,22 @@
+server:
+  url: https://logs.example.org
+  token_file: /etc/logivelle-agent/agent.key
+buffer:
+  directory: /var/lib/logivelle-agent
+  max_size: 500MB
+sources:
+  - type: syslog
+    name: local-syslog
+    bind: 127.0.0.1
+    port: 5514
+  # - type: file
+  #   name: web-errors
+  #   path: /var/log/nginx/*.log
+  #   environment: production
+  # - type: journald
+  #   units: [nginx.service, ssh.service]
+  # - type: docker
+  #   discovery: true
+  # - type: docker
+  #   name: cache
+  #   container: redis

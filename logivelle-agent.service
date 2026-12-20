@@ -1,0 +1,26 @@
+[Unit]
+Description=Logivelle log collector
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=simple
+User=logivelle-agent
+Group=logivelle-agent
+ExecStart=/usr/bin/python3 -u /opt/logivelle-agent/agent.py --config /etc/logivelle-agent/config.yml
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+StateDirectory=logivelle-agent
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

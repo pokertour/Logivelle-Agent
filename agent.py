@@ -79,11 +79,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--stdin", action="store_true")
+    group.add_argument("--config", help="Managed YAML configuration")
     for option in ("file", "docker", "unit"):
         group.add_argument("--" + option)
     group.add_argument("--syslog", type=int)
     parser.add_argument("--bind", default="127.0.0.1")
     args = parser.parse_args()
+    if args.config:
+        from managed import run
+        return run(args.config, endpoint)
     if args.syslog is not None and not 1 <= args.syslog <= 65535:
         parser.error("Invalid port")
     client = endpoint(os.getenv("LOGIVELLE_URL", ""))

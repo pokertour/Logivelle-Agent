@@ -1,0 +1,17 @@
+services:
+  agent:
+    image: ghcr.io/pokertour/logivelle-agent:v0.2.0
+    build: .
+    restart: unless-stopped
+    command: ["--config", "/etc/logivelle-agent/config.yml"]
+    ports:
+      - "127.0.0.1:5514:5514/udp"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./config.yml:/etc/logivelle-agent/config.yml:ro
+      - ./agent.key:/etc/logivelle-agent/agent.key:ro
+      - queue:/var/lib/logivelle-agent
+volumes:
+  queue:

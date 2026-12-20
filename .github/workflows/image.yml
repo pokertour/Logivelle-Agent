@@ -1,0 +1,37 @@
+name: Publish agent
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+  packages: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Test and publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 -m pip install PyYAML
+          python3 -m unittest
+          test "v$(python3 -c 'import managed;print(managed.VERSION)')" = "$GITHUB_REF_NAME"
+          image=ghcr.io/pokertour/logivelle-agent
+          docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$image:$GITHUB_REF_NAME" .
+          docker run --rm "$image:$GITHUB_REF_NAME" --help
+          for tag in "$GITHUB_REF_NAME" "sha-$GITHUB_SHA" latest; do
+            if [[ "$tag" != "$GITHUB_REF_NAME" ]]; then docker tag "$image:$GITHUB_REF_NAME" "$image:$tag"; fi
+            docker push "$image:$tag"
+          done
+          echo "Managed YAML collection, Docker labels, durable SQLite buffering and automatic startup. Requires Logivelle 0.3.0 or later for managed mode." > /tmp/notes
+          echo "Pull $image:$GITHUB_REF_NAME from [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent)." >> /tmp/notes
+          git log -1 --format="- [%h]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/%H) %s" >> /tmp/notes
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Logivelle Agent $GITHUB_REF_NAME" --notes-file /tmp/notes

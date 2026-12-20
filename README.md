@@ -1,22 +1,100 @@
 # Logivelle Agent
 
-Forward logs to [Logivelle](https://github.com/pokertour/Logivelle) with Python 3.10+ and no pip dependencies. Run one process per source and stream. Save the stream key in a file readable only by the agent.
+Collect Docker logs, Linux journal entries, rotating files and UDP syslog for [Logivelle](https://github.com/pokertour/Logivelle). Managed mode requires Logivelle 0.3.0 or later. One agent can forward multiple sources to different applications. Legacy single-source commands still use stream keys.
+
+## Managed installation
+
+1. Open **Administration → Agents** in Logivelle. Register the machine and save its one-time key in a private file named agent.key. Use one agent per host and a separate data directory for each. Never commit keys.
+2. Copy config.example.yml to config.yml. Set server.url to your HTTPS origin, with no trailing path. Keep the token_file path for the installers below. Enable only the inputs you trust on this host.
+3. Choose systemd or Compose below. The agent reports local aliases every 15 seconds. The configured host name is the one you registered on the server.
+4. Refresh **Agents**, select a detected alias, select its destination application and stream, then click **Allow source**. You can also enter the alias before startup. Collection begins after authorization. A reported alias does not grant access. Each agent can write to all of its approved routes. Separate agents across trust boundaries.
+
+### Linux service
+
+On Debian or Ubuntu with Python 3.10+ and systemd, run from a checkout.
+
+    sudo apt-get install python3 python3-yaml
+    cp config.example.yml config.yml
+    # Edit config.yml and save the agent key in agent.key with mode 0600.
+    sudo ./install.sh
+    systemctl is-enabled logivelle-agent
+    sudo journalctl -u logivelle-agent -f
+
+The installer creates a dedicated user, copies the scripts into /opt/logivelle-agent, installs configuration under /etc/logivelle-agent and enables the unit at boot. It restarts failed or exited processes after ten seconds. An explicit systemctl stop keeps it stopped until started or rebooted. Rerun the installer for updates. Local config.yml and agent.key replace the installed files if present. Protect or remove the original copies after installation.
+
+Grant only necessary file or group access. Journal collection typically requires membership in systemd-journal. Docker discovery requires docker CLI and access to a trusted Docker endpoint. Membership in the docker group can grant root-equivalent privileges. Restart the service after any permission or local configuration change.
+
+### Docker Compose
+
+Download compose.yaml and config.example.yml, or build from a checkout. Save config.yml and agent.key as above. For the included loopback UDP mapping change the syslog bind address in config.yml to 0.0.0.0 inside the container. Host files must be mounted read-only and readable by the agent. Prefer systemd for host journal collection.
+
+    sudo chown 10001:10001 config.yml agent.key
+    sudo chmod 0400 config.yml agent.key
+    docker compose pull
+    docker compose up -d
+    docker compose logs -f agent
+
+On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.2.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
+
+### Docker discovery
+
+Enable the docker discovery entry under sources. When running inside Docker, opt in to socket access using the override below. A read-only socket mount does **not** prevent privileged Docker API calls. Only use it on a trusted host. A restricted Docker endpoint with list, inspect and logs permissions is preferable.
+
+    export DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
+    docker compose -f compose.yaml -f compose.docker.yaml up -d
+
+Example service labels on a monitored application:
+
+    services:
+      redis:
+        image: redis:alpine
+        labels:
+          logivelle.enable: "true"
+          logivelle.application: "Infrastructure"
+          logivelle.stream: "redis"
+          logivelle.environment: "production"
+
+Authorize the alias Infrastructure/redis in Logivelle. Names are case-sensitive. An optional logivelle.source label overrides that alias. The environment label overrides the parsed environment. Container names are recorded in event context under _agent.origin. Only running, opted-in containers are discovered. A static docker source can name a single container without labels. Use one discovery entry and avoid overlapping static inputs.
+
+### Local inputs and remote control
+
+    server:
+      url: https://logs.example.org
+      token_file: /etc/logivelle-agent/agent.key
+    buffer:
+      directory: /var/lib/logivelle-agent
+      max_size: 500MB
+    sources:
+      - type: docker
+        discovery: true
+      - type: file
+        name: web-errors
+        path: /var/log/nginx/*.log
+      - type: journald
+        units: [nginx.service, ssh.service]
+      - type: syslog
+        name: local-syslog
+        port: 5514
+
+Allow the exact aliases web-errors, nginx.service, ssh.service and local-syslog on the server. File globs share their source alias. UDP defaults to loopback. A remote administrator can authorize, pause, resume or remove routes and rotate or revoke the agent key. Remote rules cannot specify commands, local files or new listeners. Pausing stops readers and holds queued data. Removing a route discards its pending data at the next successful sync. Recreating it gives it a new ID. Rotation requires replacing agent.key and restarting. Use the same registered agent and server URL to reuse its queue. Revocation stops server acceptance immediately. Retire the local spool securely when decommissioning.
+
+### Delivery semantics
+
+- A single process uses one reader per active input. It polls for changes every 15 seconds. The admin snapshot marks an agent offline after 90 seconds. Detected sources are advertised aliases, not a guarantee of successful delivery. Up to 200 aliases are reported. Check service logs for input errors.
+- Each line is saved in local SQLite before delivery. Backlogged logs are sent in groups of up to 50. Accepted or intentionally filtered data leaves the queue. Lost acknowledgements may cause duplicates. The local queue contains raw data before server redaction. Restrict its permissions and use encrypted storage as appropriate.
+- After an initial sync, cached routes work during outages and across restarts. A full buffer rejects new lines. The configured size bounds estimated queued data, not SQLite file overhead. Oversized lines above 64 KiB, permanently rejected individual entries (413/422) and removed routes increment the discarded counter. Check this counter and free disk space.
+- Each reader starts with new data. The queue protects data already committed to disk. Lines produced while readers are down, before discovery or during a pause may be missed. UDP has no delivery guarantee. Use a protected network. HTTPS is required outside loopback and redirects are refused.
+
+## Legacy mode
+
+Use Python 3.10+ with a stream key and one input. These commands do not use managed routing, the persistent queue or remote supervision.
 
     export LOGIVELLE_URL=https://logs.example.org
     export LOGIVELLE_KEY_FILE=/etc/logivelle/stream.key
     printf 'Connection test\n' | python3 agent.py --stdin
-
-Choose one command on the sending host.
-
     python3 agent.py --file /var/log/nginx/error.log
     python3 agent.py --unit nginx.service
     python3 agent.py --docker my-container
     python3 agent.py --syslog 5514
 
-File mode follows rotations using tail -F. Journal and Docker modes use the host CLI and start with new lines only. Docker includes stderr. Use a trusted Docker operator account. Avoid mounting the Docker socket inside containers. Syslog receives raw UDP datagrams on 127.0.0.1 by default. Only override --bind on a protected network. Configure parsing in the Logivelle stream.
-
-For containerized stdin, run docker build -t logivelle-agent . then pipe logs into the following command. The key must be readable by UID 65534.
-
-    docker run --rm -i -e LOGIVELLE_URL -e LOGIVELLE_KEY_FILE=/key -v "$LOGIVELLE_KEY_FILE:/key:ro" logivelle-agent
-
-HTTPS is mandatory outside loopback. Redirects are rejected. LOGIVELLE_KEY is an alternative to the key file. The agent sends one request per line, skips blanks and reports lines exceeding 64 KiB. It retries network failures, 429 and 5xx up to five times, then exits. Use a service supervisor. There is no disk spool or replay. Lost acknowledgements may cause duplicates and UDP or restarts may lose logs. Size traffic for the server rate limit. Run python3 -m unittest for tests.
+Install PyYAML for managed mode or tests. Run python3 -m unittest.

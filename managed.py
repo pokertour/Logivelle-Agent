@@ -1,0 +1,296 @@
+"""Managed collector. Only locally selected inputs can be opened."""
+import glob
+import json
+import os
+import re
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import yaml
+
+VERSION = "0.2.0"
+
+
+def capacity(value):
+    match = re.fullmatch(r"([1-9]\d*)(KB|MB|GB)", str(value).upper())
+    if not match:
+        raise ValueError("Use a size such as 500MB")
+    return int(match[1]) * 1024 ** {"KB": 1, "MB": 2, "GB": 3}[match[2]]
+
+
+class Spool:
+    def __init__(self, path, limit, owner):
+        self.lock = threading.Lock()
+        self.limit = limit
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.executescript("""
+            PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=FULL;
+            CREATE TABLE IF NOT EXISTS queue(id INTEGER PRIMARY KEY, route INTEGER,
+                origin TEXT, env TEXT, line TEXT, size INTEGER);
+            CREATE INDEX IF NOT EXISTS route_idx ON queue(route,id);
+            CREATE TABLE IF NOT EXISTS state(name TEXT PRIMARY KEY, value TEXT);
+        """)
+        if self.get("owner", owner) != owner:
+            raise ValueError("Use a separate spool for each server and agent")
+        self.set("owner", owner)
+        self.used = self.db.execute("SELECT coalesce(sum(size),0) FROM queue").fetchone()[0]
+
+    def get(self, name, default):
+        with self.lock:
+            row = self.db.execute("SELECT value FROM state WHERE name=?", (name,)).fetchone()
+            return json.loads(row[0]) if row else default
+
+    def set(self, name, value):
+        with self.lock, self.db:
+            self.db.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (name, json.dumps(value)))
+
+    def drop(self, count=1):
+        self.db.execute("""INSERT INTO state VALUES('dropped',?)
+            ON CONFLICT(name) DO UPDATE SET value=value+excluded.value""", (count,))
+
+    def put(self, route, origin, env, raw):
+        line = raw.decode(errors="replace").rstrip("\r\n")
+        if not line.strip():
+            return
+        size = len(line.encode()) + len(origin.encode()) + len(env.encode()) + 64
+        with self.lock, self.db:
+            if len(line.encode()) > 65536 or self.used + size > self.limit:
+                self.drop()
+                return
+            self.db.execute("INSERT INTO queue(route,origin,env,line,size) VALUES(?,?,?,?,?)",
+                            (route, origin, env, line, size))
+            self.used += size
+
+    def count(self):
+        with self.lock:
+            return self.db.execute("SELECT count(*) FROM queue").fetchone()[0]
+
+    def batch(self, route, limit=50):
+        with self.lock:
+            rows = self.db.execute("SELECT id,origin,env,line,size FROM queue WHERE route=? ORDER BY id LIMIT ?",
+                                   (route, limit)).fetchall()
+        group = []
+        total = 0
+        for row in rows:
+            total += len(json.dumps(row[3], ensure_ascii=False).encode()) + 2
+            if row[1:3] != rows[0][1:3] or total > 510000:
+                break
+            group.append(row)
+        return group
+
+    def remove(self, rows, rejected=False):
+        with self.lock, self.db:
+            if rejected:
+                self.drop(len(rows))
+            self.db.executemany("DELETE FROM queue WHERE id=?", [(r[0],) for r in rows])
+            self.used -= sum(r[4] for r in rows)
+
+    def retire(self, valid):
+        with self.lock, self.db:
+            for route, count, size in self.db.execute("SELECT route,count(*),sum(size) FROM queue GROUP BY route").fetchall():
+                if route not in valid:
+                    self.db.execute("DELETE FROM queue WHERE route=?", (route,))
+                    self.drop(count)
+                    self.used -= size
+
+
+def discovered():
+    data = subprocess.check_output(
+        ["docker", "ps", "--no-trunc", "--filter", "label=logivelle.enable=true",
+         "--format", '{{json .ID}}'], timeout=8, stderr=subprocess.DEVNULL)
+    for line in data.splitlines():
+        ident = json.loads(line)
+        if not re.fullmatch("[0-9a-f]{64}", ident):
+            continue
+        value = subprocess.check_output(["docker", "inspect", "--format",
+            '{{json .Name}} {{json .Config.Labels}}', ident], timeout=6, stderr=subprocess.DEVNULL)
+        name, labels = value.decode().split(" ", 1)
+        yield ident, json.loads(name).lstrip("/"), json.loads(labels)
+
+
+def inputs(config):
+    for item in config["sources"]:
+        name = item.get("name", "")
+        env = str(item.get("environment", ""))
+        kind = item["type"]
+        if kind == "docker" and item.get("discovery"):
+            for ident, container, labels in discovered():
+                alias = labels.get("logivelle.source") or "/".join(
+                    labels.get("logivelle." + key, "") for key in ("application", "stream"))
+                if not alias.strip("/") or alias.startswith("/") or alias.endswith("/"):
+                    continue
+                yield alias, container, labels.get("logivelle.environment", env), ("docker", ident)
+        elif kind == "docker":
+            yield name, item["container"], env, ("docker", item["container"])
+        elif kind == "file":
+            for path in glob.glob(item["path"]):
+                if os.path.isfile(path) and not os.path.islink(path):
+                    yield name, Path(path).name, env, ("file", os.path.abspath(path))
+        elif kind == "journald":
+            for unit in item["units"]:
+                yield name or unit, unit, env, ("journald", unit)
+        elif kind == "syslog":
+            port = int(item["port"])
+            yield name, "udp:"+str(port), env, ("syslog", item.get("bind", "127.0.0.1"), port)
+        else:
+            raise ValueError("Unsupported source")
+
+
+class Reader(threading.Thread):
+    def __init__(self, spool, identity):
+        super().__init__(daemon=True)
+        self.spool, self.identity = spool, identity
+        self.stop = threading.Event()
+        self.proc = None
+
+    def close(self):
+        self.stop.set()
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+
+    def run(self):
+        route, origin, env, spec = self.identity
+        kind, arg = spec[:2]
+        try:
+            if kind == "syslog":
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    sock.bind((arg, spec[2]))
+                    sock.settimeout(1)
+                    while not self.stop.is_set():
+                        try:
+                            self.spool.put(route, origin, env, sock.recv(65536))
+                        except socket.timeout:
+                            continue
+                return
+            cmd = {"file": ["tail", "-n", "0", "-F", "--", arg],
+                   "docker": ["docker", "logs", "--tail", "0", "--follow", "--", arg],
+                   "journald": ["journalctl", "--follow", "--lines=0", "--output=short-iso", "--unit", arg]}[kind]
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT if kind == "docker" else None)
+            if self.stop.is_set():
+                self.close()
+            for line in self.proc.stdout:
+                if self.stop.is_set():
+                    break
+                self.spool.put(route, origin, env, line)
+        except (OSError, sqlite3.Error):
+            print("Source unavailable", kind, file=sys.stderr)
+        finally:
+            self.close()
+            if self.proc:
+                self.proc.wait()
+
+
+def post(client, key, path, payload):
+    try:
+        client.request("POST", "/api/v1/"+path, json.dumps(payload, ensure_ascii=False).encode(),
+                       {"Content-Type": "application/json", "Accept": "application/json",
+                        "Authorization": "Bearer "+key})
+        response = client.getresponse()
+        data = response.read(524288)
+        return response.status, json.loads(data) if response.status in (200, 201) else {}
+    finally:
+        client.close()
+
+
+def deliver(client, key, spool, route):
+    rows = spool.batch(route)
+    while rows:
+        status, result = post(client, key, "agents/%d/logs/batch" % route, {
+            "logs": [r[3] for r in rows], "origin": rows[0][1], "environment": rows[0][2] or None})
+        if status == 201 and result.get("accepted", 0) + result.get("excluded", 0) == len(rows):
+            spool.remove(rows)
+            return
+        if status in (413, 422, 429) and len(rows) > 1:
+            rows = rows[:len(rows)//2]
+            continue
+        if status in (413, 422):
+            spool.remove(rows, rejected=True)
+            print("Invalid entry discarded", status, file=sys.stderr)
+            return
+        raise RuntimeError("Delivery delayed: HTTP %s" % status)
+
+
+def run(path, endpoint):
+    os.umask(0o077)
+    config = yaml.safe_load(Path(path).read_text())
+    server = config["server"]
+    key = Path(server["token_file"]).read_text().strip()
+    if not re.fullmatch(r"lv_agent_[0-9a-f]{64}", key):
+        raise ValueError("Invalid agent key")
+    origin = server["url"]
+    client = endpoint(origin)
+    buffer = config.get("buffer", {})
+    directory = Path(buffer.get("directory", "/var/lib/logivelle-agent"))
+    directory.mkdir(parents=True, exist_ok=True)
+    import fcntl
+    lock = (directory/"lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    spool = Spool(directory/"queue.sqlite", capacity(buffer.get("max_size", "500MB")),
+                  origin)
+    routes = spool.get("routes", {})
+    readers, retry = {}, {}
+    next_sync = 0
+    stopped = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stopped.set())
+    try:
+        while not stopped.is_set():
+            if time.monotonic() >= next_sync:
+                next_sync = time.monotonic()+15
+                sources = []
+                try:
+                    sources.extend(inputs(config))
+                except (OSError, subprocess.SubprocessError) as error:
+                    print("Discovery failed", type(error).__name__, file=sys.stderr)
+                sources = [s for s in sources if 0 < len(s[0]) <= 120 and len(s[2]) <= 80]
+                try:
+                    status, result = post(client, key, "agents/sync", {
+                        "version": VERSION, "sources": sorted({s[0] for s in sources})[:200],
+                        "queued": spool.count(), "dropped": spool.get("dropped", 0)})
+                    if status == 200:
+                        if spool.get("agent", result["agent"]) != result["agent"]:
+                            sys.exit("This spool belongs to another agent")
+                        spool.set("agent", result["agent"])
+                        rules = result["routes"]
+                        routes = {r["source"]: r["id"] for r in rules if r["enabled"]}
+                        spool.retire({r["id"] for r in rules})
+                        spool.set("routes", routes)
+                    elif status in (401, 403):
+                        routes = {}
+                        spool.set("routes", routes)
+                        print("Agent key rejected", file=sys.stderr)
+                    else:
+                        print("Sync HTTP", status, file=sys.stderr)
+                except Exception as error:
+                    print("Sync delayed", type(error).__name__, file=sys.stderr)
+                desired = {(routes[name], label[:128], env, spec) for name, label, env, spec in sources if name in routes}
+                for identity, reader in list(readers.items()):
+                    if identity not in desired or not reader.is_alive():
+                        reader.close()
+                        del readers[identity]
+                for identity in desired - readers.keys():
+                    readers[identity] = Reader(spool, identity)
+                    readers[identity].start()
+            for route in routes.values():
+                if stopped.is_set() or time.monotonic() < retry.get(route, 0):
+                    continue
+                try:
+                    deliver(client, key, spool, route)
+                except Exception as error:
+                    print("Retrying route", route, type(error).__name__, file=sys.stderr)
+                    retry[route] = time.monotonic()+30
+            stopped.wait(0.5)
+    finally:
+        for reader in readers.values():
+            reader.close()
+        for reader in readers.values():
+            reader.join(2)
+        spool.db.close()

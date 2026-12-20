@@ -1,0 +1,6 @@
+services:
+  agent:
+    group_add:
+      - "${DOCKER_GID:?Set DOCKER_GID to the socket group ID}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro

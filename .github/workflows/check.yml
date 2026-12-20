@@ -7,9 +7,29 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - run: python3 -m pip install PyYAML
       - run: python3 -m unittest
       - run: docker build -t logivelle-agent . && docker run --rm logivelle-agent --help
       - name: Follow a temporary systemd unit
         run: |
           sudo systemd-run --unit=logivelle-smoke --collect /bin/sh -c 'sleep 3; echo logivelle-journal-test; sleep 2'
           sudo timeout 15 python3 -c 'from agent import source; from argparse import Namespace; lines=source(Namespace(stdin=False,syslog=None,file=None,docker=None,unit="logivelle-smoke.service")); assert any(b"logivelle-journal-test" in line for line in lines); lines.close()'
+      - name: Validate boot configuration
+        run: |
+          docker compose config -q
+          DOCKER_GID=999 docker compose -f compose.yaml -f compose.docker.yaml config -q
+          sudo apt-get update -qq && sudo apt-get install -y python3-yaml
+          sudo systemd-analyze verify logivelle-agent.service
+          cp config.example.yml config.yml
+          sed -i 's|https://logs.example.org|http://127.0.0.1:19991|' config.yml
+          printf 'lv_agent_%064d\n' 1 > agent.key
+          sudo ./install.sh
+          systemctl is-enabled logivelle-agent
+          sleep 3
+          systemctl is-active logivelle-agent
+          before=$(systemctl show -p MainPID --value logivelle-agent)
+          sudo systemctl kill --signal=KILL logivelle-agent
+          sleep 14
+          systemctl is-active logivelle-agent
+          test "$before" != "$(systemctl show -p MainPID --value logivelle-agent)"
+          sudo systemctl stop logivelle-agent
