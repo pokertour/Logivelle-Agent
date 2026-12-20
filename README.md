@@ -34,7 +34,7 @@ Download compose.yaml and config.example.yml, or build from a checkout. Save con
     docker compose up -d
     docker compose logs -f agent
 
-On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.2.1, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
+On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.3.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
 
 ### Docker discovery
 
@@ -84,6 +84,35 @@ Allow the exact aliases web-errors, nginx.service, ssh.service and local-syslog 
 - Each line is saved in local SQLite before delivery. Backlogged logs are sent in groups of up to 50. Accepted or intentionally filtered data leaves the queue. Lost acknowledgements may cause duplicates. The local queue contains raw data before server redaction. Restrict its permissions and use encrypted storage as appropriate.
 - After an initial sync, cached routes work during outages and across restarts. A full buffer rejects new lines. The configured size bounds estimated queued data, not SQLite file overhead. Oversized lines above 64 KiB, permanently rejected individual entries (413/422) and removed routes increment the discarded counter. Check this counter and free disk space.
 - Each reader starts with new data. The queue protects data already committed to disk. Lines produced while readers are down, before discovery or during a pause may be missed. UDP has no delivery guarantee. Use a protected network. HTTPS is required outside loopback and redirects are refused.
+
+## Signed collector updates
+
+Install 0.3.0 once with install.sh or the new Compose image. Older agents cannot bootstrap themselves. For remote control use Logivelle 0.4.0 or later. The supervisor starts an unprivileged Python worker. An update replaces the Python collector, not the supervisor, Docker base, Python interpreter or system packages. Continue patching those through normal host maintenance.
+
+### Publisher setup
+
+Only the release maintainer performs this step. Protect release tags and review the workflow before provisioning its signing key. Generate a dedicated key once on a trusted machine outside the checkout. Do not reuse a TLS or license key. The following example requires OpenSSL and an authenticated GitHub CLI with repository secret management permission.
+
+    umask 077
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out agent-signing.pem
+    openssl pkey -in agent-signing.pem -pubout -out release.pub
+    gh secret set AGENT_SIGNING_KEY -R pokertour/Logivelle-Agent < agent-signing.pem
+
+Keep the private key in secure offline storage. Never put it in the Logivelle server, container or collector configuration. The release workflow signs the zipapp containing agent.py and managed.py and embeds it in a hidden release-note marker. Without this secret only bootstrap images are published. To sign offline instead, check out the exact trusted release tag, run python3 publish.py /secure/agent-signing.pem and append the resulting single HTML comment to the matching release notes. Do not edit the existing signed marker. Only one bundle should be present. The supervisor supports bundles up to 40,000 bytes compressed.
+
+### Host setup
+
+Distribute only the verified public key to the hosts over a trusted channel. Confirm its fingerprint out of band. On Linux install OpenSSL, place release.pub beside install.sh and rerun the installer. In Compose make release.pub readable by UID 10001 and apply the update override:
+
+    docker compose -f compose.yaml -f compose.updates.yaml up -d
+
+Include compose.docker.yaml as another -f option if needed. The public key defaults to /etc/logivelle-agent/release.pub. The optional update_public_key YAML field selects a different local path. Keep the queue volume and host configuration across deployments. Use a persistent local filesystem that permits code execution by the Python interpreter.
+
+### Operation
+
+Logivelle checks the latest stable GitHub release hourly. Its LOGIVELLE_GITHUB_TOKEN needs read-only Contents access to the agent repository when private. Administration → Agents configures manual batches, automatic installation or a weekly one-hour UTC window. The host pulls jobs through authenticated outbound sync. Manual updates override scheduling. A failed automatic version requires a manual retry or newer version.
+
+The supervisor checks the local public key, signature and increasing version before starting the candidate. A trial requires two successful control syncs within 90 seconds. A crash, timeout or interrupted trial returns to the previous version. A failed signature never activates. Health checks verify control connectivity, not all downstream log sources. Check source health separately. A full restart restarts the worker and all readers, leaving the supervisor, host and durable queue intact. No shell commands or arbitrary download URLs are accepted from the control plane.
 
 ## Legacy mode
 

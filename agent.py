@@ -86,6 +86,9 @@ def main():
     parser.add_argument("--bind", default="127.0.0.1")
     args = parser.parse_args()
     if args.config:
+        if "LV_RUNTIME" not in os.environ:
+            from launcher import supervise
+            sys.exit(supervise(["--config", args.config]))
         from managed import run
         return run(args.config, endpoint)
     if args.syslog is not None and not 1 <= args.syslog <= 65535:

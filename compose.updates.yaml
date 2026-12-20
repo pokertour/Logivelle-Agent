@@ -1,0 +1,4 @@
+services:
+  agent:
+    volumes:
+      - ./release.pub:/etc/logivelle-agent/release.pub:ro

@@ -14,7 +14,7 @@ from pathlib import Path
 
 import yaml
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 
 
 def capacity(value):
@@ -188,6 +188,28 @@ class Reader(threading.Thread):
                 self.proc.wait()
 
 
+def probe(spec):
+    """Check only the local input already selected for this reader."""
+    kind, arg = spec[:2]
+    try:
+        if kind == "file":
+            with open(arg, "rb") as stream:
+                stream.read(1)
+        elif kind in ("docker", "journald"):
+            cmd = (["docker", "logs", "--tail", "0", "--", arg] if kind == "docker" else
+                   ["journalctl", "--no-pager", "--lines=0", "--unit", arg])
+            check = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=4)
+            if b"permission denied" in check.stderr.lower():
+                return "denied"
+            if check.returncode:
+                return "unavailable"
+    except PermissionError:
+        return "denied"
+    except (OSError, subprocess.SubprocessError):
+        return "unavailable"
+    return None
+
+
 def post(client, key, path, payload):
     try:
         client.request("POST", "/api/v1/"+path, json.dumps(payload, ensure_ascii=False).encode(),
@@ -207,6 +229,7 @@ def deliver(client, key, spool, route):
             "logs": [r[3] for r in rows], "origin": rows[0][1], "environment": rows[0][2] or None})
         if status == 201 and result.get("accepted", 0) + result.get("excluded", 0) == len(rows):
             spool.remove(rows)
+            spool.set("sent:"+str(route), int(time.time()))
             return
         if status in (413, 422, 429) and len(rows) > 1:
             rows = rows[:len(rows)//2]
@@ -236,7 +259,12 @@ def run(path, endpoint):
     spool = Spool(directory/"queue.sqlite", capacity(buffer.get("max_size", "500MB")),
                   origin)
     routes = spool.get("routes", {})
-    readers, retry = {}, {}
+    readers, retry, generations, rules = {}, {}, {}, []
+    runtime = Path(os.environ["LV_RUNTIME"]) if os.getenv("LV_RUNTIME") else None
+    trial = int(os.getenv("LV_TRIAL", "0"))
+    probes = {}
+    healthy_syncs = 0
+    known_result = None
     next_sync = 0
     stopped = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -252,7 +280,37 @@ def run(path, endpoint):
                     print("Discovery failed", type(error).__name__, file=sys.stderr)
                 sources = [s for s in sources if 0 < len(s[0]) <= 120 and len(s[2]) <= 80]
                 try:
+                    with spool.lock:
+                        sizes = dict(spool.db.execute("SELECT route,count(*) FROM queue GROUP BY route"))
+                    health = []
+                    for rule in rules[:200]:
+                        rid = rule["id"]
+                        matches = [s for s in sources if s[0] == rule["source"]]
+                        workers = [r for k, r in readers.items() if k[0] == rid and r.is_alive()]
+                        status = "running"
+                        if not rule["enabled"]:
+                            status = "paused"
+                        elif not matches:
+                            status = "missing"
+                        elif any(s[3][0]=="file" and not os.access(s[3][1],os.R_OK) for s in matches):
+                            status = "denied"
+                        elif len(workers) < len(matches):
+                            status = "unavailable"
+                        elif rid in retry:
+                            status = "delayed"
+                        revision = rule.get("probe", 0)
+                        if revision and rule["enabled"] and probes.get(rid, (0,))[0] != revision:
+                            problem = next((error for match in matches if (error := probe(match[3]))), None)
+                            probes[rid] = (revision, problem)
+                        if revision and rid in probes and probes[rid][1] and status == "running":
+                            status = probes[rid][1]
+                        health.append({"id":rid, "status":status, "queued":sizes.get(rid,0),
+                            "sent":spool.get("sent:"+str(rid), None), "probe":rule.get("probe",0)})
+                    if runtime:
+                        current = json.loads((runtime/"state.json").read_text()) if (runtime/"state.json").exists() else {}
+                        known_result = current.get("result")
                     status, result = post(client, key, "agents/sync", {
+                        "health":health, "result":known_result, "updater":os.getenv("LV_UPDATER")=="1",
                         "version": VERSION, "sources": sorted({s[0] for s in sources})[:200],
                         "queued": spool.count(), "dropped": spool.get("dropped", 0)})
                     if status == 200:
@@ -260,6 +318,14 @@ def run(path, endpoint):
                             sys.exit("This spool belongs to another agent")
                         spool.set("agent", result["agent"])
                         rules = result["routes"]
+                        job = result.get("job")
+                        if runtime and job and job["id"] != (known_result or {}).get("id") and job["id"] != trial:
+                            (runtime/"request.json").write_text(json.dumps(job))
+                            return
+                        if runtime and trial:
+                            healthy_syncs += 1
+                            if healthy_syncs >= 2:
+                                (runtime/"healthy").write_text(VERSION)
                         routes = {r["source"]: r["id"] for r in rules if r["enabled"]}
                         spool.retire({r["id"] for r in rules})
                         spool.set("routes", routes)
@@ -272,10 +338,13 @@ def run(path, endpoint):
                 except Exception as error:
                     print("Sync delayed", type(error).__name__, file=sys.stderr)
                 desired = {(routes[name], label[:128], env, spec) for name, label, env, spec in sources if name in routes}
+                changes = {r["id"]:r.get("generation",0) for r in rules}
                 for identity, reader in list(readers.items()):
-                    if identity not in desired or not reader.is_alive():
+                    if identity not in desired or not reader.is_alive() or changes.get(identity[0]) != generations.get(identity[0]):
                         reader.close()
+                        reader.join(2)
                         del readers[identity]
+                generations = changes
                 for identity in desired - readers.keys():
                     readers[identity] = Reader(spool, identity)
                     readers[identity].start()
@@ -284,6 +353,7 @@ def run(path, endpoint):
                     continue
                 try:
                     deliver(client, key, spool, route)
+                    retry.pop(route, None)
                 except Exception as error:
                     print("Retrying route", route, type(error).__name__, file=sys.stderr)
                     retry[route] = time.monotonic()+30
