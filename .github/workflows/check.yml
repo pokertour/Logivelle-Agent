@@ -9,3 +9,7 @@ jobs:
       - uses: actions/checkout@v6
       - run: python3 -m unittest
       - run: docker build -t logivelle-agent . && docker run --rm logivelle-agent --help
+      - name: Follow a temporary systemd unit
+        run: |
+          sudo systemd-run --unit=logivelle-smoke --collect /bin/sh -c 'sleep 3; echo logivelle-journal-test; sleep 2'
+          sudo timeout 15 python3 -c 'from agent import source; from argparse import Namespace; lines=source(Namespace(stdin=False,syslog=None,file=None,docker=None,unit="logivelle-smoke.service")); assert any(b"logivelle-journal-test" in line for line in lines); lines.close()'
