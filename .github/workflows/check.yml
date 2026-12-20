@@ -33,3 +33,17 @@ jobs:
           systemctl is-active logivelle-agent
           test "$before" != "$(systemctl show -p MainPID --value logivelle-agent)"
           sudo systemctl stop logivelle-agent
+          sudo systemctl start logivelle-agent
+          sudo touch /var/lib/logivelle-agent/keep
+          sudo ./install.sh --cleanup
+          sudo ./install.sh --cleanup
+          test ! -e /etc/systemd/system/logivelle-agent.service
+          test ! -e /opt/logivelle-agent/agent.py
+          sudo test -f /var/lib/logivelle-agent/keep
+          sudo cmp config.yml /etc/logivelle-agent/config.yml
+          sudo cmp agent.key /etc/logivelle-agent/agent.key
+          mv config.yml config.saved
+          mv agent.key key.saved
+          sudo ./install.sh
+          systemctl is-active logivelle-agent
+          sudo ./install.sh --cleanup

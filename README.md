@@ -14,7 +14,7 @@ On Debian or Ubuntu with Python 3.10+ and systemd, use a private directory. Down
 
     sudo apt-get install wget python3 python3-yaml
     mkdir -m 700 logivelle-install && cd logivelle-install
-    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.3.1/install.sh
+    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.3.2/install.sh
     sh install.sh --prepare
     # Edit server.url and sources. Keep server.token_file unchanged.
     nano config.yml
@@ -44,6 +44,16 @@ The service user needs journal read access. The systemd-journal group allows rea
 
 Route the **ssh** alias in Logivelle and generate a new SSH event. The collector follows new lines only. A restricted journal can look empty even when journalctl exits successfully. Check the agent log for denied, missing, unavailable or delayed routes. File sources need read access and directory traversal permission. ProtectHome restricts home directories. Docker needs the CLI and socket access. Docker group membership can grant root-equivalent privileges.
 
+### Clean up a previous Linux installation
+
+Download the current installer into an empty private directory as above. Inspect it, then run:
+
+    sudo sh install.sh --cleanup
+
+This stops collection immediately, disables the systemd service and removes its unit and the three installed Python scripts. It can run twice. It leaves the service account and its group memberships, /etc/logivelle-agent, /var/lib/logivelle-agent, custom buffers, managed runtime, local installer files and server registration intact. It does not touch Docker or unrelated files. For permanent retirement, revoke the agent in Logivelle and review retained credentials and permissions.
+
+To reinstall with existing settings, run sudo sh install.sh from that directory without local config.yml, agent.key or release.pub overrides. Skip --prepare. Verify with systemctl is-active logivelle-agent.
+
 ### Docker Compose
 
 Download compose.yaml and config.example.yml, or build from a checkout. Save config.yml and agent.key as above. For the included loopback UDP mapping change the syslog bind address in config.yml to 0.0.0.0 inside the container. Host files must be mounted read-only and readable by the agent. Prefer systemd for host journal collection.
@@ -54,7 +64,7 @@ Download compose.yaml and config.example.yml, or build from a checkout. Save con
     docker compose up -d
     docker compose logs -f agent
 
-On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.3.1, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
+On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.3.2, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
 
 ### Docker discovery
 
@@ -107,7 +117,7 @@ Allow the exact aliases web-errors, nginx.service, ssh.service and local-syslog 
 
 ## Signed collector updates
 
-Install 0.3.1 once with install.sh or the new Compose image. Older agents cannot bootstrap themselves. For remote control use Logivelle 0.4.0 or later. The supervisor starts an unprivileged Python worker. An update replaces the Python collector, not the supervisor, Docker base, Python interpreter or system packages. Continue patching those through normal host maintenance.
+Install 0.3.2 once with install.sh or the new Compose image. Older agents cannot bootstrap themselves. For remote control use Logivelle 0.4.0 or later. The supervisor starts an unprivileged Python worker. An update replaces the Python collector, not the supervisor, Docker base, Python interpreter or system packages. Continue patching those through normal host maintenance.
 
 ### Publisher setup
 

@@ -2,7 +2,43 @@
 set -eu
 cd "$(dirname "$0")"
 umask 077
-base=https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.3.1
+base=https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.3.2
+cleanup() {
+    unit=/etc/systemd/system/logivelle-agent.service
+    code=/opt/logivelle-agent
+    if [ -L "$code" ] || [ -L "$unit" ]; then
+        echo "Unexpected symlink. Inspect $code and $unit first." >&2
+        exit 1
+    fi
+    if [ -f "$unit" ]; then
+        grep -q '^ExecStart=.* /opt/logivelle-agent/' "$unit" || {
+            echo "Unrecognized service. Review $unit before cleanup." >&2
+            exit 1
+        }
+        systemctl disable --now logivelle-agent.service
+        rm -f -- "$unit"
+    elif systemctl is-active --quiet logivelle-agent.service; then
+        echo "Agent running from another unit. Stop it first." >&2
+        exit 1
+    fi
+    systemctl daemon-reload
+    rm -f -- "$code/agent.py" "$code/managed.py" "$code/launcher.py"
+    if [ -d "$code" ]; then
+        rmdir "$code" 2>/dev/null || echo "Additional files kept in $code"
+    fi
+    echo "Cleanup complete. Preserved configuration, keys, service account, runtime and buffered logs."
+}
+
+case "$#:$*" in
+    0:|1:--prepare) ;;
+    1:--cleanup)
+        test "$(id -u)" = 0 || { echo "Run with sudo"; exit 1; }
+        command -v systemctl >/dev/null
+        cleanup
+        exit 0 ;;
+    *) echo "Usage: sh install.sh [--prepare|--cleanup]" >&2; exit 2 ;;
+esac
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 fetch() {
@@ -23,7 +59,7 @@ test "$(id -u)" = 0 || { echo "Run with sudo"; exit 1; }
 command -v systemctl >/dev/null
 /usr/bin/python3 -c 'import sys,yaml,sqlite3;assert sys.version_info >= (3,10)' || { echo "Install Python 3.10+ and python3-yaml first"; exit 1; }
 fetch agent.py 12c0f866640ce6a046bcece35e05911c37131ef3d30a31095eaf63fd73fbb868
-fetch managed.py 3ad64377db04ad06c466015306c153ff3c5287f5c2b63971d8c02dbbc49a4113
+fetch managed.py 13b74e2182fea056c86f278c4b1a617814c2a77f456579cee22708debc656f2c
 fetch launcher.py cb43c9f720e9fe3cdc871ab4d0de9f1b9a90a1d1d258f8e4c1f991006c1d36c8
 fetch logivelle-agent.service bd47f28ce039bb959ccee29390865b4ddcdb3271f436675b9619fc056ead0299
 fetch config.example.yml 77773955636bb2e6257ba5acc782929b475dbe8a5283d9d6d55c70b89b0edff0
