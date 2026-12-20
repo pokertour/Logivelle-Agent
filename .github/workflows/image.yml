@@ -34,7 +34,7 @@ jobs:
             if [[ "$tag" != "$GITHUB_REF_NAME" ]]; then docker tag "$image:$GITHUB_REF_NAME" "$image:$tag"; fi
             docker push "$image:$tag"
           done
-          echo "Signed enrollment, persistent Ed25519 identity and optional mTLS. Upgrade Logivelle first and rotate legacy credentials. GitHub-attested collector. Install this supervisor once per host. Use Logivelle 0.9.0 or later for keyless updates." > /tmp/notes
+          echo "Optional Ed25519 + ML-DSA-65 hybrid enrollment requires Logivelle 0.10.0 and OpenSSL 3.5+ on both hosts. Existing identities are preserved. Upgrade Logivelle first and rotate legacy credentials. GitHub-attested collector. Install this supervisor once per host. Use Logivelle 0.9.0 or later for keyless updates." > /tmp/notes
           echo "Pull $image:$GITHUB_REF_NAME from [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent)." >> /tmp/notes
           git log --format="- [%h]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/%H) %s" >> /tmp/notes
           python3 publish.py

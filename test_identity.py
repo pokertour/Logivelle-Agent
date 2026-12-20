@@ -33,3 +33,23 @@ class IdentityTests(unittest.TestCase):
             os.chmod(key, 0o644)
             with self.assertRaises(ValueError):
                 Identity(token, Path(root))
+
+    def test_hybrid_persists_both_keys_and_signs(self):
+        import subprocess
+        import base64
+        if b"ML-DSA-65" not in subprocess.check_output(["/usr/bin/openssl", "list", "-signature-algorithms"]):
+            self.skipTest("Requires OpenSSL 3.5")
+        with tempfile.TemporaryDirectory() as root:
+            token = "lv_hybrid_" + "2" * 64
+            identity = Identity(token, Path(root))
+            headers = identity.headers(token, "/api/v1/agents/sync", b"{}")
+            self.assertEqual(len(base64.b64decode(headers["X-Logivelle-MLDSA65"])), 3309)
+            self.assertEqual(len(headers["X-Logivelle-Signature"]), 128)
+            identity.marker.touch()
+            again = Identity(token, Path(root))
+            self.assertEqual(again.pq, identity.pq)
+            self.assertEqual(len(again.pq), 1952)
+            self.assertEqual(again.pq_path.stat().st_mode & 0o777, 0o600)
+            os.chmod(again.pq_path, 0o644)
+            with self.assertRaises(ValueError):
+                Identity(token, Path(root))

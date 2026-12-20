@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")"
 umask 077
-base=https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.5.0
+base=https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.6.0
 cleanup() {
     unit=/etc/systemd/system/logivelle-agent.service
     code=/opt/logivelle-agent
@@ -61,7 +61,7 @@ command -v systemctl >/dev/null
 fetch verifier.sh db680314346659cc430d3ec2476e3619ff7b4f2c2c1b1ce4107cd08ada9dca92
 fetch trusted-root.jsonl b751601b8a079b8cbacff365715fa4f4dd769f90aed105cf517debc3903fcd91
 fetch agent.py 55b989b95313ce3afbf179c91a6d7b4b4af5f49ac4b0e2b22b075be0b5e09d2e
-fetch managed.py 0ee4b9c82d803b58af3ee1e2b29e6ee036e36ef68fb52768032d4b7c0423493f
+fetch managed.py fc8856f4a3e8f55c67cd538e56b039b872e92e6a333d63a5531310f668ee3644
 fetch launcher.py 90b0a220bfb5bb30417c84ef3b2810c70c9eefb6e8662b54d6eae9fc60a89c68
 fetch logivelle-agent.service bd47f28ce039bb959ccee29390865b4ddcdb3271f436675b9619fc056ead0299
 fetch config.example.yml 5c77a88111feb1e1b0623e6385e5ee4b00c789b455f59f5050df3d50b4712db8
@@ -72,6 +72,12 @@ if [ ! -s config.yml ] && [ ! -s /etc/logivelle-agent/config.yml ]; then
 fi
 if [ ! -s agent.key ] && [ ! -s /etc/logivelle-agent/agent.key ]; then
     echo 'Missing agent.key. Save the one-time agent key in this directory (mode 0600).' >&2
+    exit 1
+fi
+credential=agent.key
+[ -s "$credential" ] || credential=/etc/logivelle-agent/agent.key
+if grep -q "^lv_hybrid_" "$credential" && ! /usr/bin/openssl list -signature-algorithms | grep -q ML-DSA-65; then
+    echo "Hybrid enrollment requires OpenSSL 3.5+ with ML-DSA-65. Use the Docker image or upgrade OpenSSL." >&2
     exit 1
 fi
 sh "$tmp/verifier.sh" "$tmp"

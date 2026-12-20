@@ -14,7 +14,7 @@ On Debian or Ubuntu with Python 3.10+ and systemd, use a private directory. Down
 
     sudo apt-get install wget python3 python3-yaml python3-cryptography
     mkdir -m 700 logivelle-install && cd logivelle-install
-    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.5.0/install.sh
+    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.6.0/install.sh
     sh install.sh --prepare
     # Edit server.url and sources. Keep server.token_file unchanged.
     nano config.yml
@@ -64,7 +64,7 @@ Download compose.yaml and config.example.yml, or build from a checkout. Save con
     docker compose up -d
     docker compose logs -f agent
 
-On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.5.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
+On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.6.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
 
 ### Docker discovery
 
@@ -149,10 +149,24 @@ Install PyYAML cryptography for managed mode or tests. Run python3 -m unittest.
 
 ## Signed enrollment and migration
 
-Upgrade Logivelle to 0.9.0 first. Install the 0.5.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.5.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
+Upgrade Logivelle to 0.9.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.6.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
 
 Existing lv_agent_ credentials continue in legacy bearer mode only on standard streams. To migrate, rotate the key of the **same host** in Administration → Agents, replace agent.key with the new lv_enroll_ token and restart within one hour. For systemd use sudoedit /etc/logivelle-agent/agent.key then sudo systemctl restart logivelle-agent. Preserve the file permissions. Rotation immediately invalidates the previous credential. For a fresh install use the enrollment token directly. Keep agent.key in place after enrollment as a stable local identifier.
 
 The agent creates a private Ed25519 key (0600) inside the buffer directory. Only its public key is registered. Protect that volume and never copy it across hosts. A compromised enrollment token can be claimed before first use. Compare the SHA-256 fingerprint shown in the admin panel with the fingerprint printed by the local service at startup before granting sources. If the private key is lost or compromised, rotate again. Retired private keys are no longer accepted by the server.
 
 Keep the clock synchronized within two minutes. Sync and delivery requests use fresh signed nonces, without unsigned fallback. A 401 can indicate an expired token, invalid identity or clock skew. A 403 can indicate a disallowed network, route or certificate. For strict streams configure server.client_cert and server.client_key as readable PEM file paths, mount them read-only and use HTTPS. See [server policy and proxy setup](https://github.com/pokertour/Logivelle/blob/main/docs/ingestion-security.md). Single-source legacy commands still require a standard stream.
+
+## Hybrid enrollment
+
+Hybrid signing is optional. Upgrade [Logivelle to 0.10.0](https://github.com/pokertour/Logivelle/blob/main/docs/ingestion-security.md#hybrid-signatures) first. Use Agent 0.6.0 or later. Both hosts need /usr/bin/openssl 3.5+ with ML-DSA-65 support. The current Docker images include it. A remote collector update alone does not install system dependencies.
+
+1. Check that the command below prints ML-DSA-65 on each host. If unavailable, keep Ed25519 or deploy the new Docker images before rotating.
+2. In Administration → Agents choose Hybrid during registration or key rotation. Rotation revokes the existing credential immediately. Save the single-use lv_hybrid_ token in agent.key and restart within one hour. Retain the same protected queue volume.
+3. Compare both SHA-256 fingerprints printed at startup against the agent panel. Confirm hybrid status on a new log before requiring Hybrid or Hybrid + mTLS on the stream. All routes of this agent now carry both signatures, even on standard streams.
+
+~~~sh
+/usr/bin/openssl list -signature-algorithms | grep ML-DSA-65
+~~~
+
+The agent generates both private keys locally inside the buffer directory (0600). Protect the entire directory. Never share or clone a volume between hosts. Each sync and batch has one Ed25519 and one ML-DSA-65 signature, even when multiple events are sent. There is no automatic fallback. If requests fail, check gateway header limits (allow at least 8 KiB per header), time synchronization, OpenSSL and key permissions. To revert, relax hybrid-only stream policies first and rotate with Hybrid unchecked.

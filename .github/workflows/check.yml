@@ -10,6 +10,7 @@ jobs:
       - run: python3 -m pip install PyYAML cryptography
       - run: python3 -m unittest
       - run: docker build -t logivelle-agent . && docker run --rm logivelle-agent --help
+      - run: docker run --rm --entrypoint python3 -v "$PWD/test_identity.py:/opt/logivelle/test_identity.py:ro" -w /opt/logivelle logivelle-agent -m unittest test_identity
       - name: Follow a temporary systemd unit
         run: |
           sudo systemd-run --unit=logivelle-smoke --collect /bin/sh -c 'sleep 3; echo logivelle-journal-test; sleep 2'

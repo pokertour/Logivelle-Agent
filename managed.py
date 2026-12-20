@@ -1,5 +1,7 @@
 """Managed collector. Only locally selected inputs can be opened."""
 import glob
+import base64
+import tempfile
 import hashlib
 import secrets
 import json
@@ -16,7 +18,7 @@ from pathlib import Path
 
 import yaml
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 
 def capacity(value):
@@ -234,14 +236,46 @@ class Identity:
             self.private = Ed25519PrivateKey.from_private_bytes(f.read())
         self.public = self.private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
 
+        self.pq = None
+        if token.startswith("lv_hybrid_"):
+            self.pq_path = path.with_suffix(".ml65.pem")
+            if self.pending and not self.pq_path.exists():
+                pem = self.openssl("genpkey", "-algorithm", "ML-DSA-65")
+                with os.fdopen(os.open(self.pq_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
+                    f.write(pem)
+                    f.flush()
+                    os.fsync(f.fileno())
+            if self.pq_path.is_symlink() or self.pq_path.stat().st_mode & 0o077:
+                raise ValueError("ML-DSA-65 private key must be mode 0600")
+            der = self.openssl("pkey", "-in", self.pq_path, "-pubout", "-outform", "DER")
+            if len(der) != 1974 or der[:22].hex() != "308207b2300b0609608648016503040312038207a100":
+                raise ValueError("Invalid ML-DSA-65 key")
+            self.pq = der[22:]
+            print("ML-DSA-65 public key SHA-256:", hashlib.sha256(self.pq).hexdigest(), file=sys.stderr)
+
+    @staticmethod
+    def openssl(*args):
+        try:
+            return subprocess.check_output(["/usr/bin/openssl", *args], timeout=5, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RuntimeError("Hybrid signing failed. Check OpenSSL 3.5+ and key permissions.") from error
+
     def headers(self, token, path, body):
         timestamp = str(int(time.time()))
         nonce = secrets.token_hex(16)
         message = "\n".join(("logivelle-v1", "POST", path, "application/json",
                              hashlib.sha256(token.encode()).hexdigest(), timestamp, nonce,
                              hashlib.sha256(body).hexdigest()))
-        return {"X-Logivelle-Time": timestamp, "X-Logivelle-Nonce": nonce,
-                "X-Logivelle-Signature": self.private.sign(message.encode()).hex()}
+        headers = {"X-Logivelle-Time": timestamp, "X-Logivelle-Nonce": nonce}
+        if self.pq:
+            message = "\n".join(("logivelle-hybrid-v1", self.public, hashlib.sha256(self.pq).hexdigest(), message))
+            with tempfile.NamedTemporaryFile() as document:
+                document.write(message.encode())
+                document.flush()
+                signature = self.openssl("pkeyutl", "-sign", "-rawin", "-inkey", self.pq_path, "-in", document.name)
+            headers["X-Logivelle-MLDSA65"] = base64.b64encode(signature).decode()
+        headers["X-Logivelle-Signature"] = self.private.sign(message.encode()).hex()
+        return headers
 
 
 def post(client, key, path, payload):
@@ -250,7 +284,10 @@ def post(client, key, path, payload):
     if key.pending:
         if path != "agents/sync":
             return 503, {}
-        status, _ = send_request(client, key.token, "agents/enroll", {"public_key": key.public}, key)
+        enrollment = {"public_key": key.public}
+        if key.pq:
+            enrollment["ml_dsa_65"] = base64.b64encode(key.pq).decode()
+        status, _ = send_request(client, key.token, "agents/enroll", enrollment, key)
         # A lost response can leave the token consumed. Prove possession on sync.
         if status not in (204, 200, 201, 401, 409):
             return status, {}
@@ -301,7 +338,7 @@ def run(path, endpoint):
     config = yaml.safe_load(Path(path).read_text())
     server = config["server"]
     key = Path(server["token_file"]).read_text().strip()
-    if not re.fullmatch(r"lv_(?:agent|enroll)_[0-9a-f]{64}", key):
+    if not re.fullmatch(r"lv_(?:agent|enroll|hybrid)_[0-9a-f]{64}", key):
         raise ValueError("Invalid agent key")
     origin = server["url"]
     client = endpoint(origin)
@@ -318,7 +355,7 @@ def run(path, endpoint):
     import fcntl
     lock = (directory/"lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    if key.startswith("lv_enroll_"):
+    if key.startswith(("lv_enroll_", "lv_hybrid_")):
         key = Identity(key, directory)
         print("Ed25519 public key SHA-256:", hashlib.sha256(bytes.fromhex(key.public)).hexdigest(), file=sys.stderr)
     else:
