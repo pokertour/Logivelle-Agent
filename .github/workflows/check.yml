@@ -1,0 +1,11 @@
+name: Agent checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: python3 -m unittest
+      - run: docker build -t logivelle-agent . && docker run --rm logivelle-agent --help
