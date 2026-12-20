@@ -5,6 +5,8 @@ on:
 permissions:
   contents: write
   packages: write
+  id-token: write
+  attestations: write
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -32,22 +34,24 @@ jobs:
             if [[ "$tag" != "$GITHUB_REF_NAME" ]]; then docker tag "$image:$GITHUB_REF_NAME" "$image:$tag"; fi
             docker push "$image:$tag"
           done
-          echo "Standalone wget installer with pinned checksums, journal permission checks and route diagnostics. Install this supervisor once on each host. Requires Logivelle 0.4.0 or later for remote control." > /tmp/notes
+          echo "GitHub-attested collector. Install this supervisor once per host. Use Logivelle 0.6.1 or later for keyless updates." > /tmp/notes
           echo "Pull $image:$GITHUB_REF_NAME from [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent)." >> /tmp/notes
           git log --format="- [%h]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/%H) %s" >> /tmp/notes
-      - name: Sign collector if the release key is provisioned
+          python3 publish.py
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        id: provenance
+        with:
+          subject-path: collector.pyz
+      - name: Verify the collector and reject tampering offline
         env:
-          RELEASE_SIGNING_KEY: ${{ secrets.AGENT_SIGNING_KEY }}
+          PROOF: ${{ steps.provenance.outputs.bundle-path }}
         run: |
-          if [[ -n "$RELEASE_SIGNING_KEY" ]]; then
-            umask 077
-            printf '%s\n' "$RELEASE_SIGNING_KEY" > "$RUNNER_TEMP/issuer.pem"
-            python3 publish.py "$RUNNER_TEMP/issuer.pem" >> /tmp/notes
-          else
-            echo "Bootstrap installation only. No signed collector bundle was published." >> /tmp/notes
-          fi
+          sh verifier.sh .
+          python3 publish.py "$PROOF" >> /tmp/notes
+          cp "$PROOF" collector.sigstore.json
+          test "$(wc -c < /tmp/notes)" -lt 65000
       - name: Create release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Logivelle Agent $GITHUB_REF_NAME" --notes-file /tmp/notes
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Logivelle Agent $GITHUB_REF_NAME" --notes-file /tmp/notes collector.pyz collector.sigstore.json

@@ -14,7 +14,7 @@ On Debian or Ubuntu with Python 3.10+ and systemd, use a private directory. Down
 
     sudo apt-get install wget python3 python3-yaml
     mkdir -m 700 logivelle-install && cd logivelle-install
-    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.3.2/install.sh
+    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.4.0/install.sh
     sh install.sh --prepare
     # Edit server.url and sources. Keep server.token_file unchanged.
     nano config.yml
@@ -50,9 +50,9 @@ Download the current installer into an empty private directory as above. Inspect
 
     sudo sh install.sh --cleanup
 
-This stops collection immediately, disables the systemd service and removes its unit and the three installed Python scripts. It can run twice. It leaves the service account and its group memberships, /etc/logivelle-agent, /var/lib/logivelle-agent, custom buffers, managed runtime, local installer files and server registration intact. It does not touch Docker or unrelated files. For permanent retirement, revoke the agent in Logivelle and review retained credentials and permissions.
+This stops collection immediately, disables the systemd service and removes its unit and the installed scripts and verifier. It can run twice. It leaves the service account and its group memberships, /etc/logivelle-agent, /var/lib/logivelle-agent, custom buffers, managed runtime, local installer files and server registration intact. It does not touch Docker or unrelated files. For permanent retirement, revoke the agent in Logivelle and review retained credentials and permissions.
 
-To reinstall with existing settings, run sudo sh install.sh from that directory without local config.yml, agent.key or release.pub overrides. Skip --prepare. Verify with systemctl is-active logivelle-agent.
+To reinstall with existing settings, run sudo sh install.sh from that directory without local config.yml or agent.key overrides. Skip --prepare. Verify with systemctl is-active logivelle-agent.
 
 ### Docker Compose
 
@@ -64,7 +64,7 @@ Download compose.yaml and config.example.yml, or build from a checkout. Save con
     docker compose up -d
     docker compose logs -f agent
 
-On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.3.2, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
+On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.4.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
 
 ### Docker discovery
 
@@ -117,32 +117,21 @@ Allow the exact aliases web-errors, nginx.service, ssh.service and local-syslog 
 
 ## Signed collector updates
 
-Install 0.3.2 once with install.sh or the new Compose image. Older agents cannot bootstrap themselves. For remote control use Logivelle 0.4.0 or later. The supervisor starts an unprivileged Python worker. An update replaces the Python collector, not the supervisor, Docker base, Python interpreter or system packages. Continue patching those through normal host maintenance.
+### Host setup
+
+Use Logivelle 0.6.1+ and bootstrap Agent 0.4.0+ once on Linux x86-64 or ARM64. Existing systemd hosts can download the installer above in a new private directory and run sudo sh install.sh without --prepare. This reuses the installed key, configuration and buffer. Docker users should pull the new image and recreate the container with its existing queue volume. Remove the old compose.updates.yaml override. No release key or GitHub login is needed. The agent authentication key remains necessary.
 
 ### Publisher setup
 
-Only the release maintainer performs this step. Protect release tags and review the workflow before provisioning its signing key. Generate a dedicated key once on a trusted machine outside the checkout. Do not reuse a TLS or license key. The following example requires OpenSSL and an authenticated GitHub CLI with repository secret management permission.
+Protect release tags and review changes to .github/workflows/image.yml. GitHub Actions uses OIDC and GitHub Artifact Attestations on this public repository. The release includes the worker and its Sigstore bundle. CI verifies the real artifact and rejects a modified copy before publishing the release.
 
-    umask 077
-    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out agent-signing.pem
-    openssl pkey -in agent-signing.pem -pubout -out release.pub
-    gh secret set AGENT_SIGNING_KEY -R pokertour/Logivelle-Agent < agent-signing.pem
-
-Keep the private key in secure offline storage. Never put it in the Logivelle server, container or collector configuration. The release workflow signs the zipapp containing agent.py and managed.py and embeds it in a hidden release-note marker. Without this secret only bootstrap images are published. To sign offline instead, check out the exact trusted release tag, run python3 publish.py /secure/agent-signing.pem and append the resulting single HTML comment to the matching release notes. Do not edit the existing signed marker. Only one bundle should be present. The supervisor supports bundles up to 40,000 bytes compressed.
-
-### Host setup
-
-Distribute only the verified public key to the hosts over a trusted channel. Confirm its fingerprint out of band. On Linux install OpenSSL, place release.pub beside install.sh and rerun the installer. In Compose make release.pub readable by UID 10001 and apply the update override:
-
-    docker compose -f compose.yaml -f compose.updates.yaml up -d
-
-Include compose.docker.yaml as another -f option if needed. The public key defaults to /etc/logivelle-agent/release.pub. The optional update_public_key YAML field selects a different local path. Keep the queue volume and host configuration across deployments. Use a persistent local filesystem that permits code execution by the Python interpreter.
+The installer fetches a SHA-256 pinned GitHub CLI into the private application directory. The image includes it too. Verification uses the packaged trusted-root.jsonl offline. Maintainers should periodically refresh it with gh attestation trusted-root, update pinned installer hashes and ship a new supervisor before trust roots rotate. Update the supervisor and verifier separately from the worker.
 
 ### Operation
 
 Logivelle checks the latest stable GitHub release hourly. Its LOGIVELLE_GITHUB_TOKEN needs read-only Contents access to the agent repository when private. Administration → Agents configures manual batches, automatic installation or a weekly one-hour UTC window. The host pulls jobs through authenticated outbound sync. Manual updates override scheduling. A failed automatic version requires a manual retry or newer version.
 
-The supervisor checks the local public key, signature and increasing version before starting the candidate. A trial requires two successful control syncs within 90 seconds. A crash, timeout or interrupted trial returns to the previous version. A failed signature never activates. Health checks verify control connectivity, not all downstream log sources. Check source health separately. A full restart restarts the worker and all readers, leaving the supervisor, host and durable queue intact. No shell commands or arbitrary download URLs are accepted from the control plane.
+The supervisor checks the artifact digest, Sigstore proof, exact workflow identity, GitHub-hosted runner, tag and increasing version before starting the candidate. A trial requires two successful control syncs within 90 seconds. A crash, timeout or interrupted trial returns to the previous version. A failed signature never activates. Health checks verify control connectivity, not all downstream log sources. Check source health separately. A full restart restarts the worker and all readers, leaving the supervisor, host and durable queue intact. No shell commands or arbitrary download URLs are accepted from the control plane.
 
 ## Legacy mode
 

@@ -1,4 +1,3 @@
+# Compatibility with existing Compose commands. Verification is built in.
 services:
-  agent:
-    volumes:
-      - ./release.pub:/etc/logivelle-agent/release.pub:ro
+  agent: {}

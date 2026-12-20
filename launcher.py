@@ -5,7 +5,6 @@ import json
 import os
 import re
 import signal
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,19 +24,31 @@ def version(value):
     return tuple(map(int, value.split(".")))
 
 
-def unpack(job, key, current):
+VERIFIER = BASE/"gh"
+ROOTS = BASE/"trusted-root.jsonl"
+REPO = "pokertour/Logivelle-Agent"
+
+
+def unpack(job, current):
     if version(job["target"]) <= version(current):
         raise ValueError("Expected newer collector")
     data = base64.b64decode(job["bundle"], validate=True)
-    signature = base64.b64decode(job["signature"], validate=True)
-    if len(data) > 40000:
-        raise ValueError("Oversized package")
-    with tempfile.NamedTemporaryFile() as temp:
-        temp.write(signature)
-        temp.flush()
-        subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(key),
-                        "-signature", temp.name], input=data, check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    proof = base64.b64decode(job["attestation"], validate=True)
+    if not 0 < len(data) <= 40000 or not 0 < len(proof) <= 32000:
+        raise ValueError("Invalid package size")
+    ref = "refs/tags/v"+job["target"]
+    identity = "https://github.com/"+REPO+"/.github/workflows/image.yml@"+ref
+    with tempfile.TemporaryDirectory() as directory:
+        artifact = Path(directory)/"collector.pyz"
+        bundle = Path(directory)/"proof.json"
+        artifact.write_bytes(data)
+        bundle.write_bytes(proof)
+        subprocess.run([str(VERIFIER), "attestation", "verify", str(artifact),
+                        "--repo", REPO, "--cert-identity", identity, "--source-ref", ref,
+                        "--deny-self-hosted-runners", "--bundle", str(bundle),
+                        "--custom-trusted-root", str(ROOTS)],
+                       env={"HOME": directory, "GH_NO_UPDATE_NOTIFIER": "1"},
+                       check=True, timeout=30, stdout=subprocess.DEVNULL)
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         if archive.read("VERSION").decode() != job["target"]:
             raise ValueError("Wrong target version")
@@ -61,7 +72,6 @@ def supervise(args):
     root.mkdir(parents=True, exist_ok=True)
     lock = (root/"lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    key = Path(config.get("update_public_key", "/etc/logivelle-agent/release.pub"))
     statefile = root/"state.json"
     request = root/"request.json"
     healthy = root/"healthy"
@@ -96,7 +106,7 @@ def supervise(args):
         running = VERSION
         if release and release["kind"] == "update":
             try:
-                payload = unpack(release, key, VERSION)
+                payload = unpack(release, VERSION)
                 program = root/"collector.pyz"
                 write(program, payload)
                 running = release["target"]
@@ -107,7 +117,7 @@ def supervise(args):
                 state.pop("active", None)
                 save()
                 program = BASE/"agent.py"
-        env = dict(os.environ, LV_RUNTIME=str(root), LV_UPDATER=str(int(key.is_file() and bool(shutil.which("openssl")))),
+        env = dict(os.environ, LV_RUNTIME=str(root), LV_UPDATER=str(int(ROOTS.is_file() and os.access(VERIFIER, os.X_OK))),
                    LV_TRIAL=str(trial["id"] if trial else 0))
         child = subprocess.Popen([sys.executable, "-u", str(program), *args], env=env)
         deadline = time.monotonic()+90
@@ -137,8 +147,9 @@ def supervise(args):
         job = json.loads(request.read_text())
         if job["kind"] == "update":
             try:
-                unpack(job, key, running)
-            except Exception:
+                unpack(job, running)
+            except Exception as error:
+                print("Update verification failed:", type(error).__name__, file=sys.stderr)
                 finish(job, "rejected")
                 continue
         elif job["kind"] != "restart":

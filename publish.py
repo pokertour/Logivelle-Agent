@@ -1,26 +1,37 @@
-"""Produce a detached signature over a self-contained collector zipapp."""
+"""Build and verify the attested collector."""
 import base64
-import io
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
 from managed import VERSION
+from launcher import unpack
 
 
-def package(key, version=VERSION):
-    output = io.BytesIO()
+def package(output):
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.write("agent.py", "__main__.py")
         archive.write("managed.py")
-        archive.writestr("VERSION", version)
-    data = output.getvalue()
-    signature = subprocess.check_output(
-        ["openssl", "dgst", "-sha256", "-sign", str(key)], input=data)
-    return {"target": version, "bundle": base64.b64encode(data).decode(),
-            "signature": base64.b64encode(signature).decode()}
+        archive.writestr("VERSION", VERSION)
+
+
+def verify(proof):
+    data = Path("collector.pyz").read_bytes()
+    job = {"target": VERSION, "bundle": base64.b64encode(data).decode(),
+           "attestation": base64.b64encode(proof.read_bytes()).decode()}
+    if unpack(job, "0.0.0") != data:
+        raise RuntimeError("Unexpected content")
+    try:
+        unpack(dict(job, bundle=base64.b64encode(data+b"!").decode()), "0.0.0")
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise RuntimeError("Modified collector accepted")
+    print("<!-- logivelle-sigstore:{bundle}.{attestation} -->".format(**job))
 
 
 if __name__ == "__main__":
-    signed = package(Path(sys.argv[1]))
-    print("<!-- logivelle-bundle:{bundle}.{signature} -->".format(**signed))
+    if len(sys.argv) == 1:
+        package("collector.pyz")
+    else:
+        verify(Path(sys.argv[1]))

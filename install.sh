@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")"
 umask 077
-base=https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.3.2
+base=https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.4.0
 cleanup() {
     unit=/etc/systemd/system/logivelle-agent.service
     code=/opt/logivelle-agent
@@ -22,7 +22,7 @@ cleanup() {
         exit 1
     fi
     systemctl daemon-reload
-    rm -f -- "$code/agent.py" "$code/managed.py" "$code/launcher.py"
+    rm -f -- "$code/agent.py" "$code/managed.py" "$code/launcher.py" "$code/gh" "$code/trusted-root.jsonl"
     if [ -d "$code" ]; then
         rmdir "$code" 2>/dev/null || echo "Additional files kept in $code"
     fi
@@ -58,9 +58,11 @@ fi
 test "$(id -u)" = 0 || { echo "Run with sudo"; exit 1; }
 command -v systemctl >/dev/null
 /usr/bin/python3 -c 'import sys,yaml,sqlite3;assert sys.version_info >= (3,10)' || { echo "Install Python 3.10+ and python3-yaml first"; exit 1; }
+fetch verifier.sh db680314346659cc430d3ec2476e3619ff7b4f2c2c1b1ce4107cd08ada9dca92
+fetch trusted-root.jsonl b751601b8a079b8cbacff365715fa4f4dd769f90aed105cf517debc3903fcd91
 fetch agent.py 12c0f866640ce6a046bcece35e05911c37131ef3d30a31095eaf63fd73fbb868
-fetch managed.py 13b74e2182fea056c86f278c4b1a617814c2a77f456579cee22708debc656f2c
-fetch launcher.py cb43c9f720e9fe3cdc871ab4d0de9f1b9a90a1d1d258f8e4c1f991006c1d36c8
+fetch managed.py ff4d75508850896e1e25b446aeedcaaf4d5341fbe5df82a93228b729422f6fd3
+fetch launcher.py 90b0a220bfb5bb30417c84ef3b2810c70c9eefb6e8662b54d6eae9fc60a89c68
 fetch logivelle-agent.service bd47f28ce039bb959ccee29390865b4ddcdb3271f436675b9619fc056ead0299
 fetch config.example.yml 77773955636bb2e6257ba5acc782929b475dbe8a5283d9d6d55c70b89b0edff0
 if [ ! -s config.yml ] && [ ! -s /etc/logivelle-agent/config.yml ]; then
@@ -72,11 +74,13 @@ if [ ! -s agent.key ] && [ ! -s /etc/logivelle-agent/agent.key ]; then
     echo 'Missing agent.key. Save the one-time agent key in this directory (mode 0600).' >&2
     exit 1
 fi
+sh "$tmp/verifier.sh" "$tmp"
 name=logivelle-agent
 getent group "$name" >/dev/null || groupadd --system "$name"
 id "$name" >/dev/null 2>&1 || useradd --system -g "$name" --home-dir /var/lib/$name --shell /usr/sbin/nologin "$name"
 install -d -m 755 /opt/$name
-install -m 644 "$tmp/agent.py" "$tmp/managed.py" "$tmp/launcher.py" /opt/$name/
+install -m 755 "$tmp/gh" /opt/$name/gh
+install -m 644 "$tmp/trusted-root.jsonl" "$tmp/agent.py" "$tmp/managed.py" "$tmp/launcher.py" /opt/$name/
 install -d -m 750 -g "$name" /etc/$name
 for file in config.yml agent.key; do
     if test -f "$file"; then
@@ -84,7 +88,6 @@ for file in config.yml agent.key; do
     fi
     test -s "/etc/$name/$file" || { echo "Provide $file before installation"; exit 1; }
 done
-if test -f release.pub; then install -m 644 release.pub /etc/$name/release.pub; fi
 install -m 644 "$tmp/$name.service" /etc/systemd/system/
 if /usr/bin/python3 -c 'import yaml; exit(not any(s["type"]=="journald" for s in yaml.safe_load(open("/etc/logivelle-agent/config.yml"))["sources"]))'; then
     if ! id -nG "$name" | tr ' ' '\n' | grep -qx systemd-journal; then
