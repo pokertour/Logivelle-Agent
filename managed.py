@@ -14,7 +14,7 @@ from pathlib import Path
 
 import yaml
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 
 def capacity(value):
@@ -180,8 +180,8 @@ class Reader(threading.Thread):
                 if self.stop.is_set():
                     break
                 self.spool.put(route, origin, env, line)
-        except (OSError, sqlite3.Error):
-            print("Source unavailable", kind, file=sys.stderr)
+        except (OSError, sqlite3.Error) as error:
+            print("Source unavailable", kind, "route", route, type(error).__name__, file=sys.stderr)
         finally:
             self.close()
             if self.proc:
@@ -198,8 +198,10 @@ def probe(spec):
         elif kind in ("docker", "journald"):
             cmd = (["docker", "logs", "--tail", "0", "--", arg] if kind == "docker" else
                    ["journalctl", "--no-pager", "--lines=0", "--unit", arg])
-            check = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=4)
-            if b"permission denied" in check.stderr.lower():
+            check = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=4, env={**os.environ, "LC_ALL": "C"})
+            if any(marker in check.stderr.lower() for marker in (
+                    b"permission denied", b"insufficient permissions",
+                    b"not seeing messages from other users", b"not permitted")):
                 return "denied"
             if check.returncode:
                 return "unavailable"
@@ -263,6 +265,9 @@ def run(path, endpoint):
     runtime = Path(os.environ["LV_RUNTIME"]) if os.getenv("LV_RUNTIME") else None
     trial = int(os.getenv("LV_TRIAL", "0"))
     probes = {}
+    diagnostics = {}
+    last_status = {}
+    print("Logivelle Agent", VERSION, "starting managed collection", file=sys.stderr)
     healthy_syncs = 0
     known_result = None
     next_sync = 0
@@ -277,7 +282,7 @@ def run(path, endpoint):
                 try:
                     sources.extend(inputs(config))
                 except (OSError, subprocess.SubprocessError) as error:
-                    print("Discovery failed", type(error).__name__, file=sys.stderr)
+                    print("Discovery failed", type(error).__name__, "Check Docker CLI and socket permissions.", file=sys.stderr)
                 sources = [s for s in sources if 0 < len(s[0]) <= 120 and len(s[2]) <= 80]
                 try:
                     with spool.lock:
@@ -304,6 +309,25 @@ def run(path, endpoint):
                             probes[rid] = (revision, problem)
                         if revision and rid in probes and probes[rid][1] and status == "running":
                             status = probes[rid][1]
+                        # A running journalctl can silently see only its own user.
+                        if rule["enabled"] and matches:
+                            first = matches[0][3]
+                            if first[0] == "journald":
+                                cached = diagnostics.get(first)
+                                if not cached or cached[0] < time.monotonic():
+                                    cached = diagnostics[first] = (time.monotonic()+60, probe(first))
+                                if cached[1]:
+                                    status = cached[1]
+                        if last_status.get(rid) != status:
+                            last_status[rid] = status
+                            hint = ""
+                            if status == "denied":
+                                hint = {"journald": "Check systemd-journal group membership and restart the service.",
+                                        "file": "Check file read and parent directory traversal permissions.",
+                                        "docker": "Check Docker endpoint access."}.get(matches[0][3][0], "")
+                            elif status == "missing":
+                                hint = "Check source alias, file glob and directory permissions."
+                            print("Route", rid, repr(rule["source"]), status, hint, file=sys.stderr)
                         health.append({"id":rid, "status":status, "queued":sizes.get(rid,0),
                             "sent":spool.get("sent:"+str(rid), None), "probe":rule.get("probe",0)})
                     if runtime:
@@ -317,6 +341,8 @@ def run(path, endpoint):
                         if spool.get("agent", result["agent"]) != result["agent"]:
                             sys.exit("This spool belongs to another agent")
                         spool.set("agent", result["agent"])
+                        if not rules and result["routes"]:
+                            print("Connected, received", len(result["routes"]), "routes", file=sys.stderr)
                         rules = result["routes"]
                         job = result.get("job")
                         if runtime and job and job["id"] != (known_result or {}).get("id") and job["id"] != trial:

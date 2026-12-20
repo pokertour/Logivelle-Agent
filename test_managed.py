@@ -43,3 +43,13 @@ class ManagedTest(unittest.TestCase):
             "logivelle.stream": "web", "logivelle.environment": "staging"})]
         self.assertEqual(list(inputs({"sources":[{"type":"docker","discovery":True}]})),
                          [("Shop/web","nginx","staging",("docker","cid"))])
+
+class PermissionsTest(unittest.TestCase):
+    @patch("managed.subprocess.run")
+    def test_journal_restricted_view(self, run):
+        from managed import probe
+        run.return_value.returncode = 0
+        run.return_value.stderr = b"Hint: You are currently not seeing messages from other users and the system."
+        self.assertEqual(probe(("journald", "ssh.service")), "denied")
+        run.return_value.stderr = b""
+        self.assertIsNone(probe(("journald", "ssh.service")))

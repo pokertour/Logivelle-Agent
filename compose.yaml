@@ -1,6 +1,6 @@
 services:
   agent:
-    image: ghcr.io/pokertour/logivelle-agent:v0.3.0
+    image: ghcr.io/pokertour/logivelle-agent:v0.3.1
     build: .
     restart: unless-stopped
     command: ["--config", "/etc/logivelle-agent/config.yml"]

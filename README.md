@@ -4,25 +4,45 @@ Collect Docker logs, Linux journal entries, rotating files and UDP syslog for [L
 
 ## Managed installation
 
-1. Open **Administration → Agents** in Logivelle. Register the machine and save its one-time key in a private file named agent.key. Use one agent per host and a separate data directory for each. Never commit keys.
-2. Copy config.example.yml to config.yml. Set server.url to your HTTPS origin, with no trailing path. Keep the token_file path for the installers below. Enable only the inputs you trust on this host.
-3. Choose systemd or Compose below. The agent reports local aliases every 15 seconds. The configured host name is the one you registered on the server.
-4. Refresh **Agents**, select a detected alias, select its destination application and stream, then click **Allow source**. You can also enter the alias before startup. Collection begins after authorization. A reported alias does not grant access. Each agent can write to all of its approved routes. Separate agents across trust boundaries.
+1. In **Administration → Agents**, register one agent per host and keep its one-time key private.
+2. Install the service below or use Compose. Enable only trusted local inputs.
+3. Refresh **Agents**, expand the host, select a detected alias and its destination stream, then choose **Allow source**. Agents sync every 15 seconds. No stream key is needed. Separate agents across trust boundaries.
 
 ### Linux service
 
-On Debian or Ubuntu with Python 3.10+ and systemd, run from a checkout.
+On Debian or Ubuntu with Python 3.10+ and systemd, use a private directory. Download only the installer. Inspect it before running it with sudo. It fetches the pinned scripts, service unit and template over HTTPS and checks their SHA-256 digests.
 
-    sudo apt-get install python3 python3-yaml
-    cp config.example.yml config.yml
-    # Edit config.yml and save the agent key in agent.key with mode 0600.
-    sudo ./install.sh
+    sudo apt-get install wget python3 python3-yaml
+    mkdir -m 700 logivelle-install && cd logivelle-install
+    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.3.1/install.sh
+    sh install.sh --prepare
+    # Edit server.url and sources. Keep server.token_file unchanged.
+    nano config.yml
+    # In Bash, paste the agent key at the hidden prompt.
+    (umask 077; read -rsp 'Agent key: ' key && printf '%s\n' "$key" > agent.key)
+    sudo sh install.sh
     systemctl is-enabled logivelle-agent
     sudo journalctl -u logivelle-agent -f
 
-The installer creates a dedicated user, copies the scripts into /opt/logivelle-agent, installs configuration under /etc/logivelle-agent and enables the unit at boot. It restarts failed or exited processes after ten seconds. An explicit systemctl stop keeps it stopped until started or rebooted. Rerun the installer for updates. Local config.yml and agent.key replace the installed files if present. Protect or remove the original copies after installation.
+Installation creates the logivelle-agent service account, installs scripts in /opt/logivelle-agent and configuration in /etc/logivelle-agent, then enables automatic startup and restart. Remove the staging copy of agent.key after installation. To upgrade, run the new installer in a fresh directory without --prepare. Existing configuration and keys are retained unless replacements are supplied. The persistent queue lives in /var/lib/logivelle-agent.
 
-Grant only necessary file or group access. Journal collection typically requires membership in systemd-journal. Docker discovery requires docker CLI and access to a trusted Docker endpoint. Membership in the docker group can grant root-equivalent privileges. Restart the service after any permission or local configuration change.
+#### Reading SSH logs from journald
+
+Use the actual unit on your distribution (ssh.service or sshd.service). Replace the sources section in config.yml with the following example.
+
+    sources:
+      - type: journald
+        name: ssh
+        units: [ssh.service]
+
+The service user needs journal read access. The systemd-journal group allows reading other system logs as well. If authorized, grant this permission **after installation**, restart the service and test using its account.
+
+    sudo usermod -aG systemd-journal logivelle-agent
+    sudo systemctl restart logivelle-agent
+    sudo -u logivelle-agent journalctl -u ssh.service -n 3 --no-pager
+    sudo journalctl -u logivelle-agent -n 50 --no-pager
+
+Route the **ssh** alias in Logivelle and generate a new SSH event. The collector follows new lines only. A restricted journal can look empty even when journalctl exits successfully. Check the agent log for denied, missing, unavailable or delayed routes. File sources need read access and directory traversal permission. ProtectHome restricts home directories. Docker needs the CLI and socket access. Docker group membership can grant root-equivalent privileges.
 
 ### Docker Compose
 
@@ -34,7 +54,7 @@ Download compose.yaml and config.example.yml, or build from a checkout. Save con
     docker compose up -d
     docker compose logs -f agent
 
-On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.3.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
+On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.3.1, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
 
 ### Docker discovery
 
@@ -87,7 +107,7 @@ Allow the exact aliases web-errors, nginx.service, ssh.service and local-syslog 
 
 ## Signed collector updates
 
-Install 0.3.0 once with install.sh or the new Compose image. Older agents cannot bootstrap themselves. For remote control use Logivelle 0.4.0 or later. The supervisor starts an unprivileged Python worker. An update replaces the Python collector, not the supervisor, Docker base, Python interpreter or system packages. Continue patching those through normal host maintenance.
+Install 0.3.1 once with install.sh or the new Compose image. Older agents cannot bootstrap themselves. For remote control use Logivelle 0.4.0 or later. The supervisor starts an unprivileged Python worker. An update replaces the Python collector, not the supervisor, Docker base, Python interpreter or system packages. Continue patching those through normal host maintenance.
 
 ### Publisher setup
 

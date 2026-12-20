@@ -32,7 +32,7 @@ jobs:
             if [[ "$tag" != "$GITHUB_REF_NAME" ]]; then docker tag "$image:$GITHUB_REF_NAME" "$image:$tag"; fi
             docker push "$image:$tag"
           done
-          echo "Managed collector updates, automatic rollback, per-route diagnostics and isolated restarts. Install this supervisor once on each host. Requires Logivelle 0.4.0 or later for remote control." > /tmp/notes
+          echo "Standalone wget installer with pinned checksums, journal permission checks and route diagnostics. Install this supervisor once on each host. Requires Logivelle 0.4.0 or later for remote control." > /tmp/notes
           echo "Pull $image:$GITHUB_REF_NAME from [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent)." >> /tmp/notes
           git log --format="- [%h]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/%H) %s" >> /tmp/notes
       - name: Sign collector if the release key is provisioned
