@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")"
 umask 077
-base=https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.4.0
+base=https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.5.0
 cleanup() {
     unit=/etc/systemd/system/logivelle-agent.service
     code=/opt/logivelle-agent
@@ -51,20 +51,20 @@ fetch() {
 }
 if [ "${1:-}" = --prepare ]; then
     test ! -e config.yml || { echo "config.yml exists"; exit 1; }
-    fetch config.example.yml 77773955636bb2e6257ba5acc782929b475dbe8a5283d9d6d55c70b89b0edff0
+    fetch config.example.yml 5c77a88111feb1e1b0623e6385e5ee4b00c789b455f59f5050df3d50b4712db8
     install -m 600 "$tmp/config.example.yml" config.yml
     exit 0
 fi
 test "$(id -u)" = 0 || { echo "Run with sudo"; exit 1; }
 command -v systemctl >/dev/null
-/usr/bin/python3 -c 'import sys,yaml,sqlite3;assert sys.version_info >= (3,10)' || { echo "Install Python 3.10+ and python3-yaml first"; exit 1; }
+/usr/bin/python3 -c 'import sys,yaml,sqlite3,cryptography;assert sys.version_info >= (3,10)' || { echo "Install Python 3.10+ and python3-yaml python3-cryptography first"; exit 1; }
 fetch verifier.sh db680314346659cc430d3ec2476e3619ff7b4f2c2c1b1ce4107cd08ada9dca92
 fetch trusted-root.jsonl b751601b8a079b8cbacff365715fa4f4dd769f90aed105cf517debc3903fcd91
-fetch agent.py 12c0f866640ce6a046bcece35e05911c37131ef3d30a31095eaf63fd73fbb868
-fetch managed.py ff4d75508850896e1e25b446aeedcaaf4d5341fbe5df82a93228b729422f6fd3
+fetch agent.py 55b989b95313ce3afbf179c91a6d7b4b4af5f49ac4b0e2b22b075be0b5e09d2e
+fetch managed.py 0ee4b9c82d803b58af3ee1e2b29e6ee036e36ef68fb52768032d4b7c0423493f
 fetch launcher.py 90b0a220bfb5bb30417c84ef3b2810c70c9eefb6e8662b54d6eae9fc60a89c68
 fetch logivelle-agent.service bd47f28ce039bb959ccee29390865b4ddcdb3271f436675b9619fc056ead0299
-fetch config.example.yml 77773955636bb2e6257ba5acc782929b475dbe8a5283d9d6d55c70b89b0edff0
+fetch config.example.yml 5c77a88111feb1e1b0623e6385e5ee4b00c789b455f59f5050df3d50b4712db8
 if [ ! -s config.yml ] && [ ! -s /etc/logivelle-agent/config.yml ]; then
     install -m 600 "$tmp/config.example.yml" config.yml
     echo "Edit config.yml (server.url and sources), save the agent key in agent.key, then run sudo sh install.sh again."

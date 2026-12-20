@@ -1,6 +1,8 @@
 server:
   url: https://logs.example.org
   token_file: /etc/logivelle-agent/agent.key
+  # client_cert: /etc/logivelle-agent/client.pem
+  # client_key: /etc/logivelle-agent/client.key
 buffer:
   directory: /var/lib/logivelle-agent
   max_size: 500MB

@@ -27,7 +27,7 @@ def verify(proof):
         pass
     else:
         raise RuntimeError("Modified collector accepted")
-    print("<!-- logivelle-sigstore:{bundle}.{attestation} -->".format(**job))
+    print("<!-- logivelle-sigstore-v2:{bundle}.{attestation} -->".format(**job))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # Logivelle Agent
 
-Collect Docker logs, Linux journal entries, rotating files and UDP syslog for [Logivelle](https://github.com/pokertour/Logivelle). Managed mode requires Logivelle 0.3.0 or later. One agent can forward multiple sources to different applications. Legacy single-source commands still use stream keys.
+Collect Docker logs, Linux journal entries, rotating files and UDP syslog for [Logivelle](https://github.com/pokertour/Logivelle). Managed mode requires Logivelle 0.9.0 or later for signed enrollment. One agent can forward multiple sources to different applications. Legacy single-source commands still use stream keys.
 
 ## Managed installation
 
@@ -12,9 +12,9 @@ Collect Docker logs, Linux journal entries, rotating files and UDP syslog for [L
 
 On Debian or Ubuntu with Python 3.10+ and systemd, use a private directory. Download only the installer. Inspect it before running it with sudo. It fetches the pinned scripts, service unit and template over HTTPS and checks their SHA-256 digests.
 
-    sudo apt-get install wget python3 python3-yaml
+    sudo apt-get install wget python3 python3-yaml python3-cryptography
     mkdir -m 700 logivelle-install && cd logivelle-install
-    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.4.0/install.sh
+    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.5.0/install.sh
     sh install.sh --prepare
     # Edit server.url and sources. Keep server.token_file unchanged.
     nano config.yml
@@ -64,7 +64,7 @@ Download compose.yaml and config.example.yml, or build from a checkout. Save con
     docker compose up -d
     docker compose logs -f agent
 
-On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.4.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
+On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.5.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
 
 ### Docker discovery
 
@@ -119,7 +119,7 @@ Allow the exact aliases web-errors, nginx.service, ssh.service and local-syslog 
 
 ### Host setup
 
-Use Logivelle 0.6.1+ and bootstrap Agent 0.4.0+ once on Linux x86-64 or ARM64. Existing systemd hosts can download the installer above in a new private directory and run sudo sh install.sh without --prepare. This reuses the installed key, configuration and buffer. Docker users should pull the new image and recreate the container with its existing queue volume. Remove the old compose.updates.yaml override. No release key or GitHub login is needed. The agent authentication key remains necessary.
+Use Logivelle 0.9.0+ and bootstrap Agent 0.5.0+ once on Linux x86-64 or ARM64. Existing systemd hosts can download the installer above in a new private directory and run sudo sh install.sh without --prepare. This reuses the installed key, configuration and buffer. Docker users should pull the new image and recreate the container with its existing queue volume. Remove the old compose.updates.yaml override. No release key or GitHub login is needed. The agent authentication key remains necessary.
 
 ### Publisher setup
 
@@ -145,4 +145,14 @@ Use Python 3.10+ with a stream key and one input. These commands do not use mana
     python3 agent.py --docker my-container
     python3 agent.py --syslog 5514
 
-Install PyYAML for managed mode or tests. Run python3 -m unittest.
+Install PyYAML cryptography for managed mode or tests. Run python3 -m unittest.
+
+## Signed enrollment and migration
+
+Upgrade Logivelle to 0.9.0 first. Install the 0.5.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.5.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
+
+Existing lv_agent_ credentials continue in legacy bearer mode only on standard streams. To migrate, rotate the key of the **same host** in Administration → Agents, replace agent.key with the new lv_enroll_ token and restart within one hour. For systemd use sudoedit /etc/logivelle-agent/agent.key then sudo systemctl restart logivelle-agent. Preserve the file permissions. Rotation immediately invalidates the previous credential. For a fresh install use the enrollment token directly. Keep agent.key in place after enrollment as a stable local identifier.
+
+The agent creates a private Ed25519 key (0600) inside the buffer directory. Only its public key is registered. Protect that volume and never copy it across hosts. A compromised enrollment token can be claimed before first use. Compare the SHA-256 fingerprint shown in the admin panel with the fingerprint printed by the local service at startup before granting sources. If the private key is lost or compromised, rotate again. Retired private keys are no longer accepted by the server.
+
+Keep the clock synchronized within two minutes. Sync and delivery requests use fresh signed nonces, without unsigned fallback. A 401 can indicate an expired token, invalid identity or clock skew. A 403 can indicate a disallowed network, route or certificate. For strict streams configure server.client_cert and server.client_key as readable PEM file paths, mount them read-only and use HTTPS. See [server policy and proxy setup](https://github.com/pokertour/Logivelle/blob/main/docs/ingestion-security.md). Single-source legacy commands still require a standard stream.

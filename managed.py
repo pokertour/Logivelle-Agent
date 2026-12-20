@@ -1,5 +1,7 @@
 """Managed collector. Only locally selected inputs can be opened."""
 import glob
+import hashlib
+import secrets
 import json
 import os
 import re
@@ -14,7 +16,7 @@ from pathlib import Path
 
 import yaml
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 
 def capacity(value):
@@ -212,11 +214,62 @@ def probe(spec):
     return None
 
 
+class Identity:
+    def __init__(self, token, directory):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        self.token = token
+        self.identifier = "lv_id_" + hashlib.sha256(token.encode()).hexdigest()
+        path = directory / (self.identifier + ".key")
+        self.marker = path.with_suffix(".bound")
+        self.pending = not self.marker.exists()
+        if self.pending and not path.exists():
+            with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
+                f.write(secrets.token_bytes(32))
+                f.flush()
+                os.fsync(f.fileno())
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
+            if os.fstat(f.fileno()).st_mode & 0o077:
+                raise ValueError("Private signing key must be mode 0600")
+            self.private = Ed25519PrivateKey.from_private_bytes(f.read())
+        self.public = self.private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+
+    def headers(self, token, path, body):
+        timestamp = str(int(time.time()))
+        nonce = secrets.token_hex(16)
+        message = "\n".join(("logivelle-v1", "POST", path, "application/json",
+                             hashlib.sha256(token.encode()).hexdigest(), timestamp, nonce,
+                             hashlib.sha256(body).hexdigest()))
+        return {"X-Logivelle-Time": timestamp, "X-Logivelle-Nonce": nonce,
+                "X-Logivelle-Signature": self.private.sign(message.encode()).hex()}
+
+
 def post(client, key, path, payload):
+    if not isinstance(key, Identity):
+        return send_request(client, key, path, payload)
+    if key.pending:
+        if path != "agents/sync":
+            return 503, {}
+        status, _ = send_request(client, key.token, "agents/enroll", {"public_key": key.public}, key)
+        # A lost response can leave the token consumed. Prove possession on sync.
+        if status not in (204, 200, 201, 401, 409):
+            return status, {}
+    status, data = send_request(client, key.identifier, path, payload, key)
+    if key.pending and status == 200:
+        key.marker.touch(mode=0o600)
+        key.pending = False
+    return status, data
+
+
+def send_request(client, token, path, payload, identity=None):
     try:
-        client.request("POST", "/api/v1/"+path, json.dumps(payload, ensure_ascii=False).encode(),
-                       {"Content-Type": "application/json", "Accept": "application/json",
-                        "Authorization": "Bearer "+key})
+        path = "/api/v1/" + path
+        body = json.dumps(payload, ensure_ascii=False).encode()
+        headers = {"Content-Type": "application/json", "Accept": "application/json",
+                   "Authorization": "Bearer " + token}
+        if identity:
+            headers.update(identity.headers(token, path, body))
+        client.request("POST", path, body, headers)
         response = client.getresponse()
         data = response.read(524288)
         return response.status, json.loads(data) if response.status in (200, 201) else {}
@@ -248,16 +301,28 @@ def run(path, endpoint):
     config = yaml.safe_load(Path(path).read_text())
     server = config["server"]
     key = Path(server["token_file"]).read_text().strip()
-    if not re.fullmatch(r"lv_agent_[0-9a-f]{64}", key):
+    if not re.fullmatch(r"lv_(?:agent|enroll)_[0-9a-f]{64}", key):
         raise ValueError("Invalid agent key")
     origin = server["url"]
     client = endpoint(origin)
+    if server.get("client_cert") or server.get("client_key"):
+        if not origin.startswith("https://") or not server.get("client_cert") or not server.get("client_key"):
+            raise ValueError("Client authentication requires HTTPS, client_cert and client_key")
+        import ssl
+        context = ssl.create_default_context()
+        context.load_cert_chain(server["client_cert"], server["client_key"])
+        client = endpoint(origin, context=context)
     buffer = config.get("buffer", {})
     directory = Path(buffer.get("directory", "/var/lib/logivelle-agent"))
     directory.mkdir(parents=True, exist_ok=True)
     import fcntl
     lock = (directory/"lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if key.startswith("lv_enroll_"):
+        key = Identity(key, directory)
+        print("Ed25519 public key SHA-256:", hashlib.sha256(bytes.fromhex(key.public)).hexdigest(), file=sys.stderr)
+    else:
+        print("Legacy bearer authentication. Rotate the agent key to enable signatures.", file=sys.stderr)
     spool = Spool(directory/"queue.sqlite", capacity(buffer.get("max_size", "500MB")),
                   origin)
     routes = spool.get("routes", {})
@@ -358,7 +423,7 @@ def run(path, endpoint):
                     elif status in (401, 403):
                         routes = {}
                         spool.set("routes", routes)
-                        print("Agent key rejected", file=sys.stderr)
+                        print("Agent authentication rejected. Check clock, enrollment expiry, key and stream policy.", file=sys.stderr)
                     else:
                         print("Sync HTTP", status, file=sys.stderr)
                 except Exception as error:

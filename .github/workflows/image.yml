@@ -24,7 +24,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python3 -m pip install PyYAML
+          python3 -m pip install PyYAML cryptography
           python3 -m unittest
           test "v$(python3 -c 'import managed;print(managed.VERSION)')" = "$GITHUB_REF_NAME"
           image=ghcr.io/pokertour/logivelle-agent
@@ -34,7 +34,7 @@ jobs:
             if [[ "$tag" != "$GITHUB_REF_NAME" ]]; then docker tag "$image:$GITHUB_REF_NAME" "$image:$tag"; fi
             docker push "$image:$tag"
           done
-          echo "GitHub-attested collector. Install this supervisor once per host. Use Logivelle 0.6.1 or later for keyless updates." > /tmp/notes
+          echo "Signed enrollment, persistent Ed25519 identity and optional mTLS. Upgrade Logivelle first and rotate legacy credentials. GitHub-attested collector. Install this supervisor once per host. Use Logivelle 0.9.0 or later for keyless updates." > /tmp/notes
           echo "Pull $image:$GITHUB_REF_NAME from [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent)." >> /tmp/notes
           git log --format="- [%h]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/%H) %s" >> /tmp/notes
           python3 publish.py

@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - run: python3 -m pip install PyYAML
+      - run: python3 -m pip install PyYAML cryptography
       - run: python3 -m unittest
       - run: docker build -t logivelle-agent . && docker run --rm logivelle-agent --help
       - name: Follow a temporary systemd unit
@@ -18,11 +18,11 @@ jobs:
         run: |
           docker compose config -q
           DOCKER_GID=999 docker compose -f compose.yaml -f compose.docker.yaml config -q
-          sudo apt-get update -qq && sudo apt-get install -y python3-yaml
+          sudo apt-get update -qq && sudo apt-get install -y python3-yaml python3-cryptography
           sudo systemd-analyze verify logivelle-agent.service
           cp config.example.yml config.yml
           sed -i 's|https://logs.example.org|http://127.0.0.1:19991|' config.yml
-          printf 'lv_agent_%064d\n' 1 > agent.key
+          printf 'lv_enroll_%064d\n' 1 > agent.key
           sudo ./install.sh
           systemctl is-enabled logivelle-agent
           sleep 3

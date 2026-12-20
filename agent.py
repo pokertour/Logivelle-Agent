@@ -11,12 +11,12 @@ import time
 from urllib.parse import urlsplit
 
 
-def endpoint(origin):
+def endpoint(origin, context=None):
     url = urlsplit(origin)
     if not url.hostname or url.username or url.password or url.path.strip("/") or url.query or url.fragment:
         raise ValueError("Set LOGIVELLE_URL to the instance origin")
     if url.scheme == "https":
-        return http.client.HTTPSConnection(url.hostname, url.port, timeout=10)
+        return http.client.HTTPSConnection(url.hostname, url.port, timeout=10, context=context)
     if url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1"):
         return http.client.HTTPConnection(url.hostname, url.port, timeout=10)
     raise ValueError("HTTPS required outside loopback")
