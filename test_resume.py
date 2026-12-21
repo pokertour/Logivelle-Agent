@@ -133,14 +133,14 @@ class ResumeTest(unittest.TestCase):
         worker = self.reader("journald", unit)
         worker.start()
         self.wait(self.initialized)
-        subprocess.run(["systemd-run", "--unit="+unit, "--collect", "/bin/sh", "-c",
+        subprocess.run(["systemd-run", "--unit="+unit, "--description=Checkpoint test", "--collect", "/bin/sh", "-c",
                         "echo first-marker; sleep 2; echo second-marker; sleep 1"], check=True)
-        self.wait(lambda:any("first-marker" in line for line in self.lines()))
+        self.wait(lambda:any(line.endswith(": first-marker") for line in self.lines()))
         self.stop(worker)
         self.restart()
         time.sleep(2.2)
         worker = self.reader("journald", unit)
         worker.start()
-        self.wait(lambda:any("second-marker" in line for line in self.lines()))
+        self.wait(lambda:any(line.endswith(": second-marker") for line in self.lines()))
         self.stop(worker)
-        self.assertEqual(sum("first-marker" in line for line in self.lines()), 1)
+        self.assertEqual(sum(line.endswith(": first-marker") for line in self.lines()), 1)
