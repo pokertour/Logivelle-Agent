@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")"
 umask 077
-base=https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.7.0
+base=https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.8.0
 cleanup() {
     unit=/etc/systemd/system/logivelle-agent.service
     code=/opt/logivelle-agent
@@ -51,7 +51,7 @@ fetch() {
 }
 if [ "${1:-}" = --prepare ]; then
     test ! -e config.yml || { echo "config.yml exists"; exit 1; }
-    fetch config.example.yml 4b4839aee90a1b61e26cde044af0047d2c4dc33585e96bb41667e0b5f6db1ee1
+    fetch config.example.yml e1410be9020631c54f1d08315c1ab85423df1140cb0e1fbca23a75fee24868f6
     install -m 600 "$tmp/config.example.yml" config.yml
     exit 0
 fi
@@ -61,10 +61,10 @@ command -v systemctl >/dev/null
 fetch verifier.sh db680314346659cc430d3ec2476e3619ff7b4f2c2c1b1ce4107cd08ada9dca92
 fetch trusted-root.jsonl b751601b8a079b8cbacff365715fa4f4dd769f90aed105cf517debc3903fcd91
 fetch agent.py 55b989b95313ce3afbf179c91a6d7b4b4af5f49ac4b0e2b22b075be0b5e09d2e
-fetch managed.py 4ebc305e9370199c8a4a985eeda57a39466c41e1cdd21a419c00319b59828a51
+fetch managed.py 4aabf8c24d1e484da47b646d9c98e649c680abe37683d027abe51c74af385638
 fetch launcher.py 90b0a220bfb5bb30417c84ef3b2810c70c9eefb6e8662b54d6eae9fc60a89c68
 fetch logivelle-agent.service bd47f28ce039bb959ccee29390865b4ddcdb3271f436675b9619fc056ead0299
-fetch config.example.yml 4b4839aee90a1b61e26cde044af0047d2c4dc33585e96bb41667e0b5f6db1ee1
+fetch config.example.yml e1410be9020631c54f1d08315c1ab85423df1140cb0e1fbca23a75fee24868f6
 if [ ! -s config.yml ] && [ ! -s /etc/logivelle-agent/config.yml ]; then
     install -m 600 "$tmp/config.example.yml" config.yml
     echo "Edit config.yml (server.url and sources), save the agent key in agent.key, then run sudo sh install.sh again."

@@ -18,7 +18,7 @@ from pathlib import Path
 
 import yaml
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 
 
 def capacity(value):
@@ -190,13 +190,99 @@ def desired_inputs(sources, routes, rules):
     return result
 
 
-def inputs(config, catalog=None):
+DEFAULTS = dict(interval=15, batch=50, buffer_percent=100, environment="", disabled=[],
+                inventories=[])
+KINDS = {"docker", "file", "journald", "syslog"}
+
+
+def validate_settings(value, config):
+    """Only accept bounded values and locally declared source types."""
+    if not isinstance(value, dict) or set(value) != set(DEFAULTS):
+        raise ValueError("Invalid settings")
+    for field, low, high in (("interval", 10, 30), ("batch", 1, 50), ("buffer_percent", 10, 100)):
+        if type(value[field]) is not int or not low <= value[field] <= high:
+            raise ValueError(field)
+    env = value["environment"]
+    if not isinstance(env, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{0,80}", env):
+        raise ValueError("environment")
+    for field in ("disabled", "inventories"):
+        items = value[field]
+        if not isinstance(items, list) or not all(isinstance(s, str) and s in KINDS for s in items):
+            raise ValueError(field)
+    if not set(value["inventories"]) <= set(standby(config)):
+        raise ValueError("Unavailable inventory")
+    return value
+
+
+def standby(config):
+    return sorted({s["type"] for s in config.get("sources") or []
+                   if s.get("inventory") == "standby" and s["type"] in KINDS - {"syslog"}})
+
+
+class RuntimeSettings:
+    def __init__(self, config, spool):
+        self.config = config
+        self.spool = spool
+        self.ceiling = spool.limit
+        self.current = {"revision": 0, "values": DEFAULTS}
+        self.rejected = None
+        self.apply(spool.get("settings", self.current), restore=True)
+
+    def apply(self, candidate, restore=False):
+        if not isinstance(candidate, dict) or type(candidate.get("revision")) is not int:
+            return False
+        rev = candidate["revision"]
+        if rev < 0:
+            return False
+        try:
+            values = candidate.get("values")
+            # Removing a local grant must not reset unrelated collection restrictions.
+            if restore and isinstance(values, dict) and isinstance(values.get("inventories"), list):
+                allowed = standby(self.config)
+                values = dict(values, inventories=[k for k in values["inventories"] if k in allowed])
+            values = validate_settings(values, self.config)
+        except ValueError as exc:
+            self.rejected = rev
+            print("Configuration rejected", rev, str(exc), file=sys.stderr)
+            return False
+        updated = {"revision": rev, "values": values}
+        if updated == self.current:
+            self.rejected = None
+            return False
+        if not restore:
+            self.spool.set("settings", updated)
+        with self.spool.lock:
+            self.spool.limit = self.ceiling * values["buffer_percent"] // 100
+        self.current, self.rejected = updated, None
+        print("Configuration applied", rev, file=sys.stderr)
+        return True
+
+    def report(self):
+        return {**self.current, "rejected": self.rejected, "standby": standby(self.config),
+                "ceiling": self.ceiling, "used": self.spool.used}
+
+    def discover(self):
+        sources, catalog = [], []
+        try:
+            sources.extend(inputs(self.config, catalog, self.current["values"]))
+        except (OSError, subprocess.SubprocessError) as error:
+            print("Discovery failed", type(error).__name__, "Check Docker CLI and socket permissions.", file=sys.stderr)
+        if len({s[0] for s in sources} | {c["source"] for c in catalog}) > 1000:
+            print("Inventory exceeds 1000 aliases. Narrow the local discovery scope.", file=sys.stderr)
+        return [s for s in sources if 0 < len(s[0]) <= 120 and len(s[2]) <= 80], catalog
+
+
+def inputs(config, catalog=None, settings=DEFAULTS):
     if catalog is None:
         catalog = []
     entries = list(config.get("sources") or [])
     if os.getenv("LV_DOCKER_INVENTORY") == "1" and not any(i["type"]=="docker" for i in entries):
         entries.insert(0, {"type":"docker", "inventory":True})
     for item in entries:
+        if item["type"] in settings["disabled"]:
+            continue
+        if item.get("inventory") == "standby" and item["type"] not in settings["inventories"]:
+            continue
         name = item.get("name", "")
         env = str(item.get("environment", ""))
         kind = item["type"]
@@ -404,8 +490,8 @@ def send_request(client, token, path, payload, identity=None):
         client.close()
 
 
-def deliver(client, key, spool, route):
-    rows = spool.batch(route)
+def deliver(client, key, spool, route, limit=50):
+    rows = spool.batch(route, limit)
     while rows:
         status, result = post(client, key, "agents/%d/logs/batch" % route, {
             "logs": [r[3] for r in rows], "origin": rows[0][1], "environment": rows[0][2] or None})
@@ -452,6 +538,7 @@ def run(path, endpoint):
         print("Legacy bearer authentication. Rotate the agent key to enable signatures.", file=sys.stderr)
     spool = Spool(directory/"queue.sqlite", capacity(buffer.get("max_size", "500MB")),
                   origin)
+    settings = RuntimeSettings(config, spool)
     routes = spool.get("routes", {})
     readers, retry, generations, rules = {}, {}, {}, spool.get("last_rules", [])
     runtime = Path(os.environ["LV_RUNTIME"]) if os.getenv("LV_RUNTIME") else None
@@ -469,15 +556,8 @@ def run(path, endpoint):
     try:
         while not stopped.is_set():
             if time.monotonic() >= next_sync:
-                next_sync = time.monotonic()+15
-                sources, catalog = [], []
-                try:
-                    sources.extend(inputs(config, catalog))
-                except (OSError, subprocess.SubprocessError) as error:
-                    print("Discovery failed", type(error).__name__, "Check Docker CLI and socket permissions.", file=sys.stderr)
-                if len({s[0] for s in sources} | {c["source"] for c in catalog}) > 1000:
-                    print("Inventory exceeds 1000 aliases. Narrow the local discovery scope.", file=sys.stderr)
-                sources = [s for s in sources if 0 < len(s[0]) <= 120 and len(s[2]) <= 80]
+                next_sync = time.monotonic() + settings.current["values"]["interval"]
+                sources, catalog = settings.discover()
                 try:
                     with spool.lock:
                         sizes = dict(spool.db.execute("SELECT route,count(*) FROM queue GROUP BY route"))
@@ -528,7 +608,7 @@ def run(path, endpoint):
                         current = json.loads((runtime/"state.json").read_text()) if (runtime/"state.json").exists() else {}
                         known_result = current.get("result")
                     status, result = post(client, key, "agents/sync", {
-                        "health":health, "result":known_result, "updater":os.getenv("LV_UPDATER")=="1",
+                        "runtime_settings": settings.report(), "health":health, "result":known_result, "updater":os.getenv("LV_UPDATER")=="1",
                         "version": VERSION, "catalog": catalog[:1000],
                         "sources": sorted({s[0] for s in sources} | {c["source"] for c in catalog})[:1000],
                         "queued": spool.count(), "dropped": spool.get("dropped", 0)})
@@ -536,6 +616,9 @@ def run(path, endpoint):
                         if spool.get("agent", result["agent"]) != result["agent"]:
                             sys.exit("This spool belongs to another agent")
                         spool.set("agent", result["agent"])
+                        if settings.apply(result.get("runtime_settings")):
+                            sources, catalog = settings.discover()
+                            next_sync = time.monotonic() + 2
                         if not rules and result["routes"]:
                             print("Connected, received", len(result["routes"]), "routes", file=sys.stderr)
                         rules = result["routes"]
@@ -559,7 +642,8 @@ def run(path, endpoint):
                         print("Sync HTTP", status, file=sys.stderr)
                 except Exception as error:
                     print("Sync delayed", type(error).__name__, file=sys.stderr)
-                desired = desired_inputs(sources, routes, rules)
+                fallback = settings.current["values"]["environment"]
+                desired = desired_inputs([(a,b,c or fallback,d) for a,b,c,d in sources], routes, rules)
                 changes = {r["id"]:r.get("generation",0) for r in rules}
                 for identity, reader in list(readers.items()):
                     if identity not in desired or not reader.is_alive() or changes.get(identity[0]) != generations.get(identity[0]):
@@ -574,7 +658,7 @@ def run(path, endpoint):
                 if stopped.is_set() or time.monotonic() < retry.get(route, 0):
                     continue
                 try:
-                    deliver(client, key, spool, route)
+                    deliver(client, key, spool, route, settings.current["values"]["batch"])
                     retry.pop(route, None)
                 except Exception as error:
                     print("Retrying route", route, type(error).__name__, file=sys.stderr)

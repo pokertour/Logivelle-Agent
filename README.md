@@ -14,7 +14,7 @@ On Debian or Ubuntu with Python 3.10+ and systemd, use a private directory. Down
 
     sudo apt-get install wget python3 python3-yaml python3-cryptography
     mkdir -m 700 logivelle-install && cd logivelle-install
-    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.7.0/install.sh
+    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.8.0/install.sh
     sh install.sh --prepare
     # Edit server.url and sources. Keep server.token_file unchanged.
     nano config.yml
@@ -64,7 +64,7 @@ Download compose.yaml and config.example.yml, or build from a checkout. Save con
     docker compose up -d
     docker compose logs -f agent
 
-On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.7.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
+On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.8.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
 
 ### Docker discovery
 
@@ -108,6 +108,16 @@ Example service labels on a monitored application:
           logivelle.environment: "production"
 
 Authorize the alias Infrastructure/redis in Logivelle. Names are case-sensitive. An optional logivelle.source label overrides that alias. The environment label overrides the parsed environment. Container names are recorded in event context under _agent.origin. Only running, opted-in containers are discovered. A static docker source can name a single container without labels. Use one discovery entry and avoid overlapping static inputs.
+
+### Central collector settings
+
+Upgrade [Logivelle](https://github.com/pokertour/Logivelle) to 0.14.0 first, then upgrade the managed agent to 0.8.0 or later. Open **Administration → Agents**, expand a host and open **Collector settings**. Only instance administrators can change these settings. Save and wait for the agent to acknowledge the revision. Offline agents catch up on their next sync. You can restore the previous revision or return to local defaults.
+
+- Set the sync interval (10–30 seconds), batch size (1–50 events), default environment for sources without an explicit value and queue budget (10–100% of local capacity).
+- Disable collection by type (Docker, journald, files or syslog). Queued events continue to drain. Reducing the budget preserves queued events but new entries may be dropped while full.
+- For optional discovery, declare sources with `inventory: standby` in config.yml and restart once. Enabling a type activates all its standby entries. Only locally approved paths and permitted services are accessible. Associate discovered sources with streams separately.
+
+Remote settings apply live and persist in the queue database without editing config.yml. Credentials, TLS, paths, units, permissions and listening ports stay local. Invalid changes are rejected and the last valid settings remain in effect.
 
 ### Local inputs and remote control
 
@@ -172,7 +182,7 @@ Install PyYAML cryptography for managed mode or tests. Run python3 -m unittest.
 
 ## Signed enrollment and migration
 
-Upgrade Logivelle to 0.9.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.7.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
+Upgrade Logivelle to 0.9.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.8.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
 
 Existing lv_agent_ credentials continue in legacy bearer mode only on standard streams. To migrate, rotate the key of the **same host** in Administration → Agents, replace agent.key with the new lv_enroll_ token and restart within one hour. For systemd use sudoedit /etc/logivelle-agent/agent.key then sudo systemctl restart logivelle-agent. Preserve the file permissions. Rotation immediately invalidates the previous credential. For a fresh install use the enrollment token directly. Keep agent.key in place after enrollment as a stable local identifier.
 

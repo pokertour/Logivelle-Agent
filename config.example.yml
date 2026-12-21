@@ -30,3 +30,11 @@ sources:
   # - type: file
   #   inventory: true
   #   path: /var/log/nginx/*.log
+  # Alternatively, allow the instance admin to enable discovery by type.
+  # - type: docker
+  #   inventory: standby
+  # - type: journald
+  #   inventory: standby
+  # - type: file
+  #   inventory: standby
+  #   path: /var/log/nginx/*.log

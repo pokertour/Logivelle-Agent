@@ -88,3 +88,37 @@ class InventoryTest(unittest.TestCase):
             catalog=[]
             list(inputs({"sources":[{"type":"file","inventory":True,"path":d+"/*.log"}]},catalog))
             self.assertEqual([x["name"] for x in catalog],[str(first)])
+
+class SettingsTest(unittest.TestCase):
+    def test_apply_restart_reject_reset_and_standby(self):
+        from managed import RuntimeSettings, DEFAULTS
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "web.log").touch()
+            config = {"sources":[{"type":"file","inventory":"standby","path":d+"/*.log"}]}
+            queue = Spool(d+"/state.db", 1000, "one")
+            settings = RuntimeSettings(config,queue)
+            self.assertEqual(settings.discover()[0],[])
+            queue.put(1,"web","",b"a"*600)
+            values = dict(DEFAULTS,buffer_percent=40,interval=20,batch=10,inventories=["file"])
+            self.assertTrue(settings.apply(dict(revision=1,values=values)))
+            self.assertEqual(queue.limit,400)
+            self.assertEqual(queue.count(),1)
+            self.assertEqual(len(settings.discover()[0]),1)
+            queue.db.close()
+            queue = Spool(d+"/state.db",1000,"one")
+            settings = RuntimeSettings(config,queue)
+            self.assertEqual(settings.report()["revision"],1)
+            for invalid in [dict(batch=0),dict(interval=True),dict(buffer_percent=200),
+                            dict(path="/etc"),dict(inventories=["docker"])]:
+                self.assertFalse(settings.apply(dict(revision=2,values=dict(values,**invalid))))
+                self.assertEqual(settings.report()["rejected"],2)
+                self.assertEqual(settings.current["values"],values)
+            settings.apply(dict(revision=3,values=dict(values,disabled=["file"])))
+            self.assertEqual(settings.discover()[0],[])
+            restored = RuntimeSettings({},queue)
+            self.assertEqual(restored.current["values"]["disabled"], ["file"])
+            self.assertEqual(restored.current["values"]["inventories"], [])
+            settings.apply(dict(revision=4,values=DEFAULTS))
+            self.assertEqual(queue.limit,1000)
+            queue.db.close()
