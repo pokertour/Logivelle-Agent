@@ -1,6 +1,6 @@
 services:
   agent:
-    image: ghcr.io/pokertour/logivelle-agent:v0.9.0
+    image: ghcr.io/pokertour/logivelle-agent:v0.10.0
     build: .
     restart: unless-stopped
     environment:

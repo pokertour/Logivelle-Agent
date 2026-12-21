@@ -1,4 +1,6 @@
 """Managed collector. Only locally selected inputs can be opened."""
+import datetime
+import stat
 import glob
 import base64
 import tempfile
@@ -19,7 +21,7 @@ from pathlib import Path
 
 import yaml
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 
 
 def capacity(value):
@@ -60,12 +62,15 @@ class Spool:
         self.db.execute("""INSERT INTO state VALUES('dropped',?)
             ON CONFLICT(name) DO UPDATE SET value=value+excluded.value""", (count,))
 
-    def put(self, route, origin, env, raw):
+    def put(self, route, origin, env, raw, checkpoint=None):
         line = raw.decode(errors="replace").rstrip("\r\n")
-        if not line.strip():
-            return
         size = len(line.encode()) + len(origin.encode()) + len(env.encode()) + 64
         with self.lock, self.db:
+            if checkpoint:
+                self.db.execute("INSERT OR REPLACE INTO state VALUES(?,?)",
+                                (checkpoint[0], json.dumps(checkpoint[1])))
+            if not line.strip():
+                return
             if len(line.encode()) > 65536 or self.used + size > self.limit:
                 self.drop()
                 return
@@ -342,6 +347,125 @@ class Reader(threading.Thread):
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
 
+    def follow_file(self, key, saved, path):
+        route, origin, env, _ = self.identity
+        while not self.stop.is_set():
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            with os.fdopen(fd, 'rb', buffering=65536) as stream:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("Not a regular file")
+                inode = [info.st_dev, info.st_ino]
+                offset = info.st_size if saved is None else 0
+                if saved and saved["inode"] == inode:
+                    offset = saved["offset"]
+
+                def anchor(pos):
+                    return hashlib.sha256(os.pread(fd, min(pos, 64), max(0, pos-64))).hexdigest()
+
+                if offset > info.st_size or (offset and saved and anchor(offset) != saved["anchor"]):
+                    offset = 0
+                tail = os.pread(fd, min(offset, 64), max(0, offset-64))
+                marker = hashlib.sha256(tail).hexdigest()
+                saved = dict(inode=inode, offset=offset, anchor=marker)
+                self.spool.set(key, saved)
+                stream.seek(offset)
+                while not self.stop.is_set():
+                    line = stream.readline(65539)
+                    if line.endswith(b"\n") or len(line) == 65539:
+                        offset = stream.tell()
+                        tail = (tail + line)[-64:]
+                        marker = hashlib.sha256(tail).hexdigest()
+                        saved = dict(inode=inode, offset=offset, anchor=marker)
+                        self.spool.put(route, origin, env, line, (key, saved))
+                        continue
+                    # Keep incomplete lines uncommitted. Drain the old descriptor before switching.
+                    try:
+                        current = os.stat(path, follow_symlinks=False)
+                    except FileNotFoundError:
+                        current = None
+                    if current and [current.st_dev, current.st_ino] != inode:
+                        break
+                    if os.fstat(fd).st_size < offset or anchor(offset) != marker:
+                        saved = {}
+                        break
+                    self.stop.wait(.2)
+                    if anchor(offset) != marker:
+                        saved = {}
+                        break
+                    stream.seek(offset)
+
+    def follow_command(self, cmd, channel):
+        out = subprocess.DEVNULL if channel == "stderr" else subprocess.PIPE
+        err = {"both": subprocess.STDOUT, "stderr": subprocess.PIPE, "stdout": None}[channel]
+        self.proc = subprocess.Popen(cmd, stdout=out, stderr=err)
+        if self.stop.is_set():
+            self.close()
+        with self.proc.stdout or self.proc.stderr as pipe:
+            for line in pipe:
+                if self.stop.is_set():
+                    break
+                yield line
+
+    def follow_docker(self, key, saved, container, channel, history):
+        route, origin, env, _ = self.identity
+        # A configured initial history applies independently to each replacement.
+        if not saved or (history and saved.get("container") != container):
+            old = "history:" + str(route) + ":" + container
+            lookback = history if history in (300, 3600, 86400) and not self.spool.get(old, False) else 0
+            saved = dict(time=datetime.datetime.fromtimestamp(time.time()-lookback, datetime.timezone.utc)
+                         .strftime("%Y-%m-%dT%H:%M:%S.%f000Z"), counts={})
+            saved["container"] = container
+            self.spool.set(key, saved)
+            if lookback:
+                self.spool.set(old, True)
+        # Docker --since includes the boundary. Preserve multiplicity even for identical messages.
+        boundary = saved["time"]
+        skip = saved["counts"].copy() if saved.get("container") == container else {}
+        cmd = ["docker", "logs", "--timestamps", "--follow", "--since", boundary, "--", container]
+        for line in self.follow_command(cmd, channel):
+            stamp, _, raw = line.partition(b" ")
+            if not re.fullmatch(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}Z", stamp):
+                print("Docker returned an untimestamped record, route", route, file=sys.stderr)
+                continue
+            stamp = stamp.decode()
+            digest = hashlib.sha256(raw).hexdigest()
+            if stamp == boundary and skip.get(digest, 0):
+                skip[digest] -= 1
+                continue
+            if stamp > saved["time"]:
+                saved = dict(time=stamp, counts={}, container=container)
+            if stamp == saved["time"]:
+                counts = saved["counts"]
+                counts[digest] = counts.get(digest, 0) + 1
+            self.spool.put(route, origin, env, raw, (key, saved))
+
+    def follow_journal(self, key, saved, unit):
+        route, origin, env, _ = self.identity
+        if not saved:
+            saved = {"since": time.time_ns() // 1000}
+            self.spool.set(key, saved)
+        position = ("--after-cursor=" + saved["cursor"] if "cursor" in saved
+                    else "--since=@%d.%06d" % divmod(saved["since"], 1000000))
+        cmd = ["journalctl", "--follow", "--no-tail", "--output=json", "--all", "--unit", unit, position]
+        for line in self.follow_command(cmd, "stdout"):
+            if not line.startswith(b"{"):
+                continue
+            item = json.loads(line)
+            cursor = item["__CURSOR"]
+            if cursor == saved.get("cursor"):
+                continue
+            message = item.get("MESSAGE", "")
+            if isinstance(message, list):
+                message = (bytes(message).decode(errors="replace") if all(isinstance(v,int) for v in message)
+                           else " ".join(map(str,message)))
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(int(item["__REALTIME_TIMESTAMP"])//1000000))
+            tag = item.get("SYSLOG_IDENTIFIER") or item.get("_COMM") or unit
+            pid = "[" + item["_PID"] + "]" if "_PID" in item else ""
+            raw = f"{stamp} {item.get('_HOSTNAME','localhost')} {tag}{pid}: {message}"
+            saved = {"cursor": cursor}
+            self.spool.put(route, origin, env, raw.encode(), (key, saved))
+
     def run(self):
         route, origin, env, spec = self.identity
         kind, arg = spec[:2]
@@ -356,27 +480,16 @@ class Reader(threading.Thread):
                         except socket.timeout:
                             continue
                 return
-            cmd = {"file": ["tail", "-n", "0", "-F", "--", arg],
-                   "docker": ["docker", "logs", "--tail", "0", "--follow", "--", arg],
-                   "journald": ["journalctl", "--follow", "--lines=0", "--output=short-iso", "--unit", arg]}[kind]
-            out, err = subprocess.PIPE, None
-            if kind == "docker":
-                channel, history = spec[2:]
-                marker = "history:" + str(route) + ":" + arg
-                if history in (300, 3600, 86400) and not self.spool.get(marker, False):
-                    cmd[2:4] = ["--since", str(history) + "s"]
-                    self.spool.set(marker, True)
-                err = subprocess.STDOUT if channel == "both" else subprocess.DEVNULL
-                if channel == "stderr":
-                    out, err = subprocess.DEVNULL, subprocess.PIPE
-            self.proc = subprocess.Popen(cmd, stdout=out, stderr=err)
-            if self.stop.is_set():
-                self.close()
-            for line in (self.proc.stdout or self.proc.stderr):
-                if self.stop.is_set():
-                    break
-                self.spool.put(route, origin, env, line)
-        except (OSError, sqlite3.Error) as error:
+            scope = [arg] if kind != "docker" else [origin, spec[2]]
+            key = f"cursor:{route}:{kind}:" + hashlib.sha256(json.dumps(scope).encode()).hexdigest()
+            saved = self.spool.get(key, None)
+            if kind == "file":
+                self.follow_file(key, saved, arg)
+            elif kind == "docker":
+                self.follow_docker(key, saved, arg, *spec[2:])
+            elif kind == "journald":
+                self.follow_journal(key, saved, arg)
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
             print("Source unavailable", kind, "route", route, type(error).__name__, file=sys.stderr)
         finally:
             self.close()
@@ -667,6 +780,16 @@ def run(path, endpoint):
                         reader.join(2)
                         del readers[identity]
                 generations = changes
+                # Paused or removed routes must not replay intentionally excluded data.
+                inactive = set(settings.current["values"]["disabled"])
+                if config.get("mode") == "central":
+                    inactive.update(KINDS - set(settings.current["values"]["inventories"]))
+                active_ids = set(routes.values())
+                with spool.lock, spool.db:
+                    for (key,) in spool.db.execute("SELECT name FROM state WHERE name LIKE 'cursor:%'").fetchall():
+                        _, rid, kind, _ = key.split(":")
+                        if int(rid) not in active_ids or kind in inactive:
+                            spool.db.execute("DELETE FROM state WHERE name=?", (key,))
                 for identity in desired - readers.keys():
                     readers[identity] = Reader(spool, identity)
                     readers[identity].start()

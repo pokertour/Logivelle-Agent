@@ -8,7 +8,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: python3 -m pip install PyYAML cryptography
-      - run: python3 -m unittest
+      - run: LV_TEST_DOCKER=1 python3 -m unittest
       - run: docker build -t logivelle-agent . && docker run --rm logivelle-agent --help
       - run: docker run --rm --entrypoint python3 -v "$PWD/test_identity.py:/opt/logivelle/test_identity.py:ro" -w /opt/logivelle logivelle-agent -m unittest test_identity
       - name: Check label-free discovery through the private proxy
@@ -28,6 +28,7 @@ jobs:
           docker compose config -q
           DOCKER_GID=999 docker compose -f compose.yaml -f compose.docker.yaml config -q
           sudo apt-get update -qq && sudo apt-get install -y python3-yaml python3-cryptography
+          sudo env LV_TEST_JOURNAL=1 timeout 25 python3 -m unittest test_resume.ResumeTest.test_real_journal
           sudo systemd-analyze verify logivelle-agent.service
           cp config.example.yml config.yml
           sed -i 's|https://logs.example.org|http://127.0.0.1:19991|' config.yml
