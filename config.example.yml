@@ -6,35 +6,7 @@ server:
 buffer:
   directory: /var/lib/logivelle-agent
   max_size: 500MB
-sources:
-  - type: syslog
-    name: local-syslog
-    bind: 127.0.0.1
-    port: 5514
-  # - type: file
-  #   name: web-errors
-  #   path: /var/log/nginx/*.log
-  #   environment: production
-  # - type: journald
-  #   units: [nginx.service, ssh.service]
-  # - type: docker
-  #   discovery: true
-  # - type: docker
-  #   name: cache
-  #   container: redis
-  # Inventory only. Enable the local sources you want admins to see.
-  # - type: docker
-  #   inventory: true
-  # - type: journald
-  #   inventory: true
-  # - type: file
-  #   inventory: true
-  #   path: /var/log/nginx/*.log
-  # Alternatively, allow the instance admin to enable discovery by type.
-  # - type: docker
-  #   inventory: standby
-  # - type: journald
-  #   inventory: standby
-  # - type: file
-  #   inventory: standby
-  #   path: /var/log/nginx/*.log
+# Only connection settings and host permission boundaries are local.
+mode: central
+# allowed_files: ["/var/log/nginx/*.log"]
+# Remove mode: central only for legacy sources-based configurations.

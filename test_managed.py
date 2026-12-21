@@ -11,6 +11,17 @@ class ManagedTest(unittest.TestCase):
         self.path = directory.name+"/queue.db"
         self.queue = Spool(self.path, 1000, "test")
 
+    def test_central_requires_server_activation(self):
+        from managed import central_sources, RuntimeSettings, DEFAULTS
+        config = central_sources({"mode":"central", "sources":[{"type":"file"}]})
+        settings = RuntimeSettings(config, self.queue)
+        self.assertIn("syslog", settings.report()["standby"])
+        self.assertEqual(settings.discover()[0], [])
+        self.assertTrue(settings.apply(dict(revision=7, values=dict(DEFAULTS, inventories=["syslog"]))))
+        self.assertEqual(settings.discover()[0][0][3], ("syslog","127.0.0.1",5514))
+        self.assertFalse(settings.apply(dict(revision=8, values=dict(DEFAULTS, inventories=["file"]))))
+        self.assertEqual(settings.report()["revision"], 7)
+
     def tearDown(self):
         self.queue.db.close()
 

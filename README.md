@@ -4,6 +4,8 @@ Collect Docker logs, Linux journal entries, rotating files and UDP syslog for [L
 
 ## Managed installation
 
+**New installations require Logivelle 0.15+ for central mode.** Register a host in Administration → Agents and copy the systemd or Compose command. The only required local information is the server address and enrollment credential. The generated bootstrap file has no collection rules. Enable inputs in Logivelle, then map discovered sources to streams. Existing sources-based installations retain their configuration on upgrade. To migrate, back up config.yml, keep connection and buffer settings, replace sources with `mode: central`, restart and review mappings. Legacy aliases can differ from inventory IDs. Allow queued events to drain first.
+
 1. In **Administration → Agents**, register one agent per host and keep its one-time key private.
 2. Install the service below or use Compose. Enable only trusted local inputs.
 3. Refresh **Agents**, expand the host, select a detected alias and its destination stream, then choose **Allow source**. Agents sync every 15 seconds. No stream key is needed. Separate agents across trust boundaries.
@@ -14,10 +16,8 @@ On Debian or Ubuntu with Python 3.10+ and systemd, use a private directory. Down
 
     sudo apt-get install wget python3 python3-yaml python3-cryptography
     mkdir -m 700 logivelle-install && cd logivelle-install
-    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.8.0/install.sh
-    sh install.sh --prepare
-    # Edit server.url and sources. Keep server.token_file unchanged.
-    nano config.yml
+    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.9.0/install.sh
+    sh install.sh --prepare https://logs.example.org
     # In Bash, paste the agent key at the hidden prompt.
     (umask 077; read -rsp 'Agent key: ' key && printf '%s\n' "$key" > agent.key)
     sudo sh install.sh
@@ -28,12 +28,7 @@ Installation creates the logivelle-agent service account, installs scripts in /o
 
 #### Reading SSH logs from journald
 
-Use the actual unit on your distribution (ssh.service or sshd.service). Replace the sources section in config.yml with the following example.
-
-    sources:
-      - type: journald
-        name: ssh
-        units: [ssh.service]
+Enable Journald in Collector settings, then map ssh.service or sshd.service to a stream after discovery.
 
 The service user needs journal read access. The systemd-journal group allows reading other system logs as well. If authorized, grant this permission **after installation**, restart the service and test using its account.
 
@@ -42,7 +37,7 @@ The service user needs journal read access. The systemd-journal group allows rea
     sudo -u logivelle-agent journalctl -u ssh.service -n 3 --no-pager
     sudo journalctl -u logivelle-agent -n 50 --no-pager
 
-Route the **ssh** alias in Logivelle and generate a new SSH event. The collector follows new lines only. A restricted journal can look empty even when journalctl exits successfully. Check the agent log for denied, missing, unavailable or delayed routes. File sources need read access and directory traversal permission. ProtectHome restricts home directories. Docker needs the CLI and socket access. Docker group membership can grant root-equivalent privileges.
+After mapping the unit, generate a new SSH event. The collector follows new lines only. A restricted journal can look empty even when journalctl exits successfully. Check the agent log for denied, missing, unavailable or delayed routes. File sources need read access and directory traversal permission. ProtectHome restricts home directories. Docker needs the CLI and socket access. Docker group membership can grant root-equivalent privileges.
 
 ### Clean up a previous Linux installation
 
@@ -56,7 +51,7 @@ To reinstall with existing settings, run sudo sh install.sh from that directory 
 
 ### Docker Compose
 
-Download compose.yaml and config.example.yml, or build from a checkout. Save config.yml and agent.key as above. For the included loopback UDP mapping change the syslog bind address in config.yml to 0.0.0.0 inside the container. Host files must be mounted read-only and readable by the agent. Prefer systemd for host journal collection.
+Download compose.yaml and config.example.yml, or build from a checkout. Save config.yml and agent.key as above. The included Compose file publishes UDP 5514 on host loopback. Syslog remains inactive until enabled and mapped. Host files must be mounted read-only and readable by the agent. Prefer systemd for host journal collection.
 
     sudo chown 10001:10001 config.yml agent.key
     sudo chmod 0400 config.yml agent.key
@@ -64,18 +59,18 @@ Download compose.yaml and config.example.yml, or build from a checkout. Save con
     docker compose up -d
     docker compose logs -f agent
 
-On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.8.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
+On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.9.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
 
 ### Docker discovery
 
-With [Logivelle 0.13+](https://github.com/pokertour/Logivelle#managed-source-inventory), use the Docker override below alongside compose.yaml and docker-read.cfg. If you have no existing Docker source, this override enables inventory automatically. For an existing label-based installation, replace the Docker discovery entry with the inventory entry below to switch modes. Keep the previous aliases until their queues are empty.
+With [Logivelle 0.15+](https://github.com/pokertour/Logivelle#managed-source-inventory), use the Docker override below alongside compose.yaml and docker-read.cfg. Enable Docker in the admin panel after starting the proxy. For an existing label-based installation, replace the Docker discovery entry with the inventory entry below to switch modes. Keep the previous aliases until their queues are empty.
 
     export DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
     docker compose -f compose.yaml -f compose.docker.yaml up -d
 
 The agent connects to a private HAProxy endpoint. Only the proxy mounts the Docker socket. It permits GET and HEAD for version, ping, container listing, inspection and logs. A read-only socket mount by itself does not restrict Docker API operations. Inspection can expose environment variables to the agent. Treat the proxy and agent as trusted, keep this network isolated and never publish port 2375.
 
-For a systemd installation, install the Docker CLI and provide access to a restricted Docker endpoint via DOCKER_HOST in a service override. Direct Docker group membership grants host-level privileges. Select only the local inventories you intend to expose in config.yml, then restart the agent once.
+For a systemd installation, install the Docker CLI and provide access to a restricted Docker endpoint via DOCKER_HOST in a service override. Direct Docker group membership grants host-level privileges. Restart once, then enable Docker in Logivelle. The following example is for legacy installations without central mode only.
 
     sources:
       - type: docker
@@ -88,7 +83,7 @@ For a systemd installation, install the Docker CLI and provide access to a restr
 
 Journald inventory requires systemctl and permission to read the journal (usually the systemd-journal group). Files require directory traversal and read permissions. Use a separate trusted glob for Apache or Laravel logs. Never point a glob at a directory writable by untrusted users. Avoid overlapping globs and Docker entries.
 
-Every 15 seconds, the agent reports up to 1000 source aliases and selected metadata. Docker includes stopped containers, image names, state and Compose projects. No new reader starts before the instance administrator associates a source under **Administration → Agents**. Previously approved routes continue during server outages. Compose identities use the project, service and replica number, with container name as fallback. Reusing an identity reuses its authorization. Missing sources retain their mappings. Ignored sources remain hidden until restored.
+Every 15 seconds by default, the agent reports up to 1000 source aliases and selected metadata. Docker includes stopped containers, image names, state and Compose projects. No new reader starts before the instance administrator associates a source under **Administration → Agents**. Previously approved routes continue during server outages. Compose identities use the project, service and replica number, with container name as fallback. Reusing an identity reuses its authorization. Missing sources retain their mappings. Ignored sources remain hidden until restored.
 
 The default reads new lines only. Docker routes can request 5 minutes, 1 hour or 24 hours once per route and container ID, with stdout, stderr or both. Docker merges output for TTY containers. The initial window is best effort, not a durable cursor. Recreating a route may replay data. Select a logging driver supported by docker logs.
 
@@ -111,15 +106,15 @@ Authorize the alias Infrastructure/redis in Logivelle. Names are case-sensitive.
 
 ### Central collector settings
 
-Upgrade [Logivelle](https://github.com/pokertour/Logivelle) to 0.14.0 first, then upgrade the managed agent to 0.8.0 or later. Open **Administration → Agents**, expand a host and open **Collector settings**. Only instance administrators can change these settings. Save and wait for the agent to acknowledge the revision. Offline agents catch up on their next sync. You can restore the previous revision or return to local defaults.
+Upgrade [Logivelle](https://github.com/pokertour/Logivelle) to 0.15.0 first, then upgrade the managed agent to 0.9.0 or later. Open **Administration → Agents**, expand a host and open **Collector settings**. Only instance administrators can change these settings. Save and wait for the agent to acknowledge the revision. Offline agents catch up on their next sync. You can restore the previous revision or restore any of the last 20 saved revisions as a new version.
 
 - Set the sync interval (10–30 seconds), batch size (1–50 events), default environment for sources without an explicit value and queue budget (10–100% of local capacity).
 - Disable collection by type (Docker, journald, files or syslog). Queued events continue to drain. Reducing the budget preserves queued events but new entries may be dropped while full.
-- For optional discovery, declare sources with `inventory: standby` in config.yml and restart once. Enabling a type activates all its standby entries. Only locally approved paths and permitted services are accessible. Associate discovered sources with streams separately.
+- Docker and Journald are offered when available. Syslog uses loopback UDP 5514 on Linux. For files set `allowed_files: ["/var/log/nginx/*.log"]` locally and restart once. Enabling a type activates all its standby entries. Only locally approved paths and permitted services are accessible. Associate discovered sources with streams separately.
 
 Remote settings apply live and persist in the queue database without editing config.yml. Credentials, TLS, paths, units, permissions and listening ports stay local. Invalid changes are rejected and the last valid settings remain in effect.
 
-### Local inputs and remote control
+### Legacy local inputs and remote control (without central mode)
 
     server:
       url: https://logs.example.org
@@ -143,7 +138,7 @@ Allow the exact aliases web-errors, nginx.service, ssh.service and local-syslog 
 
 ### Delivery semantics
 
-- A single process uses one reader per active input. It polls for changes every 15 seconds. The admin snapshot marks an agent offline after 90 seconds. Detected sources are advertised aliases, not a guarantee of successful delivery. Up to 200 aliases are reported. Check service logs for input errors.
+- A single process uses one reader per active input. It polls for changes every 15 seconds. The admin snapshot marks an agent offline after 90 seconds. Detected sources are advertised aliases, not a guarantee of successful delivery. Up to 1000 aliases and 200 route health reports are sent. Check service logs for input errors.
 - Each line is saved in local SQLite before delivery. Backlogged logs are sent in groups of up to 50. Accepted or intentionally filtered data leaves the queue. Lost acknowledgements may cause duplicates. The local queue contains raw data before server redaction. Restrict its permissions and use encrypted storage as appropriate.
 - After an initial sync, cached routes work during outages and across restarts. A full buffer rejects new lines. The configured size bounds estimated queued data, not SQLite file overhead. Oversized lines above 64 KiB, permanently rejected individual entries (413/422) and removed routes increment the discarded counter. Check this counter and free disk space.
 - Each reader starts with new data. The queue protects data already committed to disk. Lines produced while readers are down, before discovery or during a pause may be missed. UDP has no delivery guarantee. Use a protected network. HTTPS is required outside loopback and redirects are refused.
@@ -182,7 +177,7 @@ Install PyYAML cryptography for managed mode or tests. Run python3 -m unittest.
 
 ## Signed enrollment and migration
 
-Upgrade Logivelle to 0.9.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.8.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
+Upgrade Logivelle to 0.9.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.9.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
 
 Existing lv_agent_ credentials continue in legacy bearer mode only on standard streams. To migrate, rotate the key of the **same host** in Administration → Agents, replace agent.key with the new lv_enroll_ token and restart within one hour. For systemd use sudoedit /etc/logivelle-agent/agent.key then sudo systemctl restart logivelle-agent. Preserve the file permissions. Rotation immediately invalidates the previous credential. For a fresh install use the enrollment token directly. Keep agent.key in place after enrollment as a stable local identifier.
 
@@ -203,3 +198,10 @@ Hybrid signing is optional. Upgrade [Logivelle to 0.10.0](https://github.com/pok
 ~~~
 
 The agent generates both private keys locally inside the buffer directory (0600). Protect the entire directory. Never share or clone a volume between hosts. Each sync and batch has one Ed25519 and one ML-DSA-65 signature, even when multiple events are sent. There is no automatic fallback. If requests fail, check gateway header limits (allow at least 8 KiB per header), time synchronization, OpenSSL and key permissions. To revert, relax hybrid-only stream policies first and rotate with Hybrid unchecked.
+
+
+### Rotation and container replacement
+
+File readers use `tail -n 0 -F`. Prefer rename plus recreate with the same permissions and reopen the writer. Copy-truncate can lose lines. Avoid matching rotated archives. Readers do not persist byte offsets, so events written during downtime may be missed.
+
+Docker inventory tracks Compose project/service/replica or a standalone container name. When the ID changes, the next sync reattaches to the replacement. Live-only mode skips earlier startup output. Select 5 minutes, 1 hour or 24 hours of history for a first read per route and container ID, subject to Docker retention. This is a lookback window, not a durable cursor. The queue protects events already collected.

@@ -7,6 +7,7 @@ import secrets
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import sqlite3
@@ -18,7 +19,7 @@ from pathlib import Path
 
 import yaml
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 
 
 def capacity(value):
@@ -214,9 +215,24 @@ def validate_settings(value, config):
     return value
 
 
+def central_sources(config):
+    """Offer host capabilities. No reader starts until the server opts in."""
+    if config.get("mode") != "central":
+        return config
+    sources = [{"type": "syslog", "name": "local-syslog", "bind": "0.0.0.0" if os.getenv("LV_SYSLOG_CONTAINER") == "1" else "127.0.0.1",
+                "port": 5514, "inventory": "standby"}]
+    if shutil.which("journalctl"):
+        sources.append({"type": "journald", "inventory": "standby"})
+    if shutil.which("docker") and (os.getenv("DOCKER_HOST") or os.access("/var/run/docker.sock", os.R_OK | os.W_OK)):
+        sources.append({"type": "docker", "inventory": "standby"})
+    for path in config.get("allowed_files", []):
+        sources.append({"type": "file", "inventory": "standby", "path": path})
+    return dict(config, sources=sources)
+
+
 def standby(config):
     return sorted({s["type"] for s in config.get("sources") or []
-                   if s.get("inventory") == "standby" and s["type"] in KINDS - {"syslog"}})
+                   if s.get("inventory") == "standby" and s["type"] in KINDS})
 
 
 class RuntimeSettings:
@@ -258,7 +274,7 @@ class RuntimeSettings:
         return True
 
     def report(self):
-        return {**self.current, "rejected": self.rejected, "standby": standby(self.config),
+        return {**self.current, **({"central": True} if self.config.get("mode") == "central" else {}), "rejected": self.rejected, "standby": standby(self.config),
                 "ceiling": self.ceiling, "used": self.spool.used}
 
     def discover(self):
@@ -276,7 +292,7 @@ def inputs(config, catalog=None, settings=DEFAULTS):
     if catalog is None:
         catalog = []
     entries = list(config.get("sources") or [])
-    if os.getenv("LV_DOCKER_INVENTORY") == "1" and not any(i["type"]=="docker" for i in entries):
+    if config.get("mode") != "central" and os.getenv("LV_DOCKER_INVENTORY") == "1" and not any(i["type"]=="docker" for i in entries):
         entries.insert(0, {"type":"docker", "inventory":True})
     for item in entries:
         if item["type"] in settings["disabled"]:
@@ -286,7 +302,7 @@ def inputs(config, catalog=None, settings=DEFAULTS):
         name = item.get("name", "")
         env = str(item.get("environment", ""))
         kind = item["type"]
-        if item.get("inventory"):
+        if item.get("inventory") and kind != "syslog":
             try:
                 yield from inventory(item, catalog)
             except (OSError, subprocess.SubprocessError) as error:
@@ -511,7 +527,7 @@ def deliver(client, key, spool, route, limit=50):
 
 def run(path, endpoint):
     os.umask(0o077)
-    config = yaml.safe_load(Path(path).read_text())
+    config = central_sources(yaml.safe_load(Path(path).read_text()))
     server = config["server"]
     key = Path(server["token_file"]).read_text().strip()
     if not re.fullmatch(r"lv_(?:agent|enroll|hybrid)_[0-9a-f]{64}", key):

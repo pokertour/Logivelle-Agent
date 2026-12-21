@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")"
 umask 077
-base=https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.8.0
+base=https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.9.0
 cleanup() {
     unit=/etc/systemd/system/logivelle-agent.service
     code=/opt/logivelle-agent
@@ -30,13 +30,13 @@ cleanup() {
 }
 
 case "$#:$*" in
-    0:|1:--prepare) ;;
+    0:|1:--prepare|2:--prepare" "*) ;;
     1:--cleanup)
         test "$(id -u)" = 0 || { echo "Run with sudo"; exit 1; }
         command -v systemctl >/dev/null
         cleanup
         exit 0 ;;
-    *) echo "Usage: sh install.sh [--prepare|--cleanup]" >&2; exit 2 ;;
+    *) echo "Usage: sh install.sh [--prepare [URL]|--cleanup]" >&2; exit 2 ;;
 esac
 
 tmp=$(mktemp -d)
@@ -51,7 +51,19 @@ fetch() {
 }
 if [ "${1:-}" = --prepare ]; then
     test ! -e config.yml || { echo "config.yml exists"; exit 1; }
-    fetch config.example.yml e1410be9020631c54f1d08315c1ab85423df1140cb0e1fbca23a75fee24868f6
+    if [ "$#" = 2 ]; then
+        python3 - "$2" <<'PYURL'
+import json, sys, urllib.parse
+url = sys.argv[1].rstrip("/")
+parsed = urllib.parse.urlsplit(url)
+if parsed.scheme not in ("https", "http") or not parsed.hostname or parsed.username is not None or parsed.query or parsed.fragment or any(c.isspace() for c in url):
+    sys.exit("Invalid Logivelle URL")
+with open("config.yml", "x") as f:
+    json.dump({"mode":"central","server":{"url":url,"token_file":"/etc/logivelle-agent/agent.key"}}, f)
+PYURL
+        exit 0
+    fi
+    fetch config.example.yml dc1807507d997e2e599cf9e9b89b2e4b7db11f20d121018840d638151b6d57af
     install -m 600 "$tmp/config.example.yml" config.yml
     exit 0
 fi
@@ -61,13 +73,13 @@ command -v systemctl >/dev/null
 fetch verifier.sh db680314346659cc430d3ec2476e3619ff7b4f2c2c1b1ce4107cd08ada9dca92
 fetch trusted-root.jsonl b751601b8a079b8cbacff365715fa4f4dd769f90aed105cf517debc3903fcd91
 fetch agent.py 55b989b95313ce3afbf179c91a6d7b4b4af5f49ac4b0e2b22b075be0b5e09d2e
-fetch managed.py 4aabf8c24d1e484da47b646d9c98e649c680abe37683d027abe51c74af385638
+fetch managed.py 5fcbbdeea0e0cade9a8da74daecdebb72a82203f14a682675b0937251d52f4bf
 fetch launcher.py 90b0a220bfb5bb30417c84ef3b2810c70c9eefb6e8662b54d6eae9fc60a89c68
 fetch logivelle-agent.service bd47f28ce039bb959ccee29390865b4ddcdb3271f436675b9619fc056ead0299
-fetch config.example.yml e1410be9020631c54f1d08315c1ab85423df1140cb0e1fbca23a75fee24868f6
+fetch config.example.yml dc1807507d997e2e599cf9e9b89b2e4b7db11f20d121018840d638151b6d57af
 if [ ! -s config.yml ] && [ ! -s /etc/logivelle-agent/config.yml ]; then
     install -m 600 "$tmp/config.example.yml" config.yml
-    echo "Edit config.yml (server.url and sources), save the agent key in agent.key, then run sudo sh install.sh again."
+    echo "Edit config.yml (server.url), save the agent key in agent.key, then run sudo sh install.sh again."
     exit 0
 fi
 if [ ! -s agent.key ] && [ ! -s /etc/logivelle-agent/agent.key ]; then
@@ -95,7 +107,7 @@ for file in config.yml agent.key; do
     test -s "/etc/$name/$file" || { echo "Provide $file before installation"; exit 1; }
 done
 install -m 644 "$tmp/$name.service" /etc/systemd/system/
-if /usr/bin/python3 -c 'import yaml; exit(not any(s["type"]=="journald" for s in yaml.safe_load(open("/etc/logivelle-agent/config.yml"))["sources"]))'; then
+if /usr/bin/python3 -c 'import yaml; c=yaml.safe_load(open("/etc/logivelle-agent/config.yml")); exit(c.get("mode")!="central" and not any(s["type"]=="journald" for s in c.get("sources",[])))'; then
     if ! id -nG "$name" | tr ' ' '\n' | grep -qx systemd-journal; then
         echo "Journald needs read access. If authorized, run: sudo usermod -aG systemd-journal $name && sudo systemctl restart $name" >&2
     fi
