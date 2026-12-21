@@ -10,10 +10,39 @@ class ManagedTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.path = directory.name+"/queue.db"
         self.queue = Spool(self.path, 1000, "test")
+    def test_log_patterns_and_local_boundary(self):
+        from pathlib import Path
+        from managed import central_sources, RuntimeSettings, DEFAULTS
+        root = Path(self.path).parent
+        (root/"app.log").touch()
+        (root/"app.log.gz").touch()
+        (root/"copy.log").symlink_to(root/"app.log")
+        (root/"link").symlink_to(root)
+        settings = RuntimeSettings(central_sources(dict(mode="central", file_roots=[str(root)])), self.queue)
+        def apply(*paths):
+            return settings.apply(dict(revision=1, values=dict(DEFAULTS, inventories=["file"], paths=list(paths))))
+        self.assertFalse(apply("/etc/test.log"))
+        self.assertFalse(apply(str(root/"../test.log")))
+        self.assertFalse(apply(str(root/".env")))
+        self.assertTrue(apply(str(root/"*.log"), str(root/"app.log"), str(root/"link/*.log"), str(root/"missing/*.log")))
+        self.assertEqual(len(settings.discover()[0]), 1)
+        self.assertEqual([x["status"] for x in settings.discovery["checks"]], ["ok","ok","denied","missing"])
+        restored = RuntimeSettings(central_sources(dict(mode="central", file_roots=[])), self.queue)
+        self.assertEqual(restored.discover()[0], [])
+
+    def test_docker_failure_report(self):
+        from managed import central_sources, RuntimeSettings, DEFAULTS
+        with patch("managed.shutil.which", return_value="/usr/bin/docker"), patch.dict("os.environ", DOCKER_HOST="unix:///test"):
+            settings = RuntimeSettings(central_sources(dict(mode="central")), self.queue)
+            self.assertTrue(settings.apply(dict(revision=1, values=dict(DEFAULTS, inventories=["docker"]))))
+            with patch("managed.subprocess.check_output", side_effect=PermissionError):
+                self.assertEqual(settings.discover()[0], [])
+            self.assertEqual(settings.discovery["docker"], "failed")
+
 
     def test_central_requires_server_activation(self):
         from managed import central_sources, RuntimeSettings, DEFAULTS
-        config = central_sources({"mode":"central", "sources":[{"type":"file"}]})
+        config = central_sources({"mode":"central", "file_roots":[], "sources":[{"type":"file"}]})
         settings = RuntimeSettings(config, self.queue)
         self.assertIn("syslog", settings.report()["standby"])
         self.assertEqual(settings.discover()[0], [])

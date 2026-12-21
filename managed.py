@@ -21,7 +21,7 @@ from pathlib import Path
 
 import yaml
 
-VERSION = "0.12.0"
+VERSION = "0.13.0"
 
 
 def capacity(value):
@@ -204,7 +204,7 @@ def source_id(prefix, name):
 
 
 def inventory(item, catalog):
-    """Report metadata only. Never accept a command, unit or path from the server."""
+    """Report metadata only. Only use locally configured inventory entries here."""
     kind = item["type"]
     env = str(item.get("environment", ""))
     if kind == "docker":
@@ -272,10 +272,99 @@ DEFAULTS = dict(interval=15, batch=50, buffer_percent=100, environment="", disab
 KINDS = {"docker", "file", "journald", "syslog"}
 
 
+def file_roots(config):
+    if config.get("mode") != "central":
+        return []
+    roots = config.get("file_roots", [] if config.get("allowed_files") else ["/var/log"])
+    if not isinstance(roots, list) or len(roots) > 16 or any(
+            not isinstance(r, str) or len(r) > 110 or not re.fullmatch(r"(/[\w-][\w.-]*)+", r, re.ASCII)
+            or r.split("/")[1] in {"etc", "proc", "dev", "sys", "run"} for r in roots):
+        raise ValueError("Invalid local file_roots")
+    return roots
+
+
+def permitted(pattern, roots):
+    return (isinstance(pattern, str) and len(pattern) <= 128
+            and re.fullmatch(r"(/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+/([a-zA-Z0-9_*-][a-zA-Z0-9_.*-]*\.log|syslog|messages|secure)", pattern)
+            and any(pattern.startswith(root + "/") for root in roots))
+
+
+def directory_fd(path):
+    fd = os.open("/", os.O_DIRECTORY)
+    try:
+        for part in Path(path).parts[1:]:
+            child = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def log_fd(path):
+    parent = directory_fd(os.path.dirname(os.path.abspath(path)))
+    try:
+        name = os.path.basename(path)
+        if not stat.S_ISREG(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
+            raise PermissionError("Regular log required")
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            os.close(fd)
+            raise PermissionError("Unsafe log file")
+        return fd
+    finally:
+        os.close(parent)
+
+
+def scan_logs(pattern, sources, catalog, seen):
+    import fnmatch
+    directory, mask = os.path.split(pattern)
+    result = dict(path=pattern, count=0, status="empty")
+    try:
+        parent = directory_fd(directory)
+        try:
+            with os.scandir(parent) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= 10000 or len(catalog) >= 1000:
+                        result["status"] = "limited"
+                        break
+                    name = entry.name
+                    if not fnmatch.fnmatchcase(name, mask) or name.startswith(".") or not entry.is_file(follow_symlinks=False):
+                        continue
+                    path = os.path.join(directory, name)
+                    if len(path) > 128 or not re.fullmatch("[a-zA-Z0-9_.-]+", name):
+                        continue
+                    try:
+                        os.close(log_fd(path))
+                    except OSError:
+                        result["status"] = "denied"
+                        continue
+                    result["count"] += 1
+                    if result["status"] == "empty":
+                        result["status"] = "ok"
+                    alias = source_id("file", path)
+                    if alias not in seen:
+                        seen.add(alias)
+                        catalog.append(dict(source=alias, kind="file", name=path))
+                        sources.append((alias, name, "", ("file", path)))
+        finally:
+            os.close(parent)
+    except FileNotFoundError:
+        result["status"] = "missing"
+    except OSError:
+        result["status"] = "denied"
+    return result
+
+
 def validate_settings(value, config):
     """Only accept bounded values and locally declared source types."""
-    if not isinstance(value, dict) or set(value) != set(DEFAULTS):
+    if not isinstance(value, dict) or set(value) - {"paths"} != set(DEFAULTS):
         raise ValueError("Invalid settings")
+    paths = value.get("paths", [])
+    if not isinstance(paths, list) or len(paths) > 16 or any(not permitted(p, file_roots(config)) for p in paths):
+        raise ValueError("Invalid or unauthorized log pattern")
     for field, low, high in (("interval", 10, 30), ("batch", 1, 50), ("buffer_percent", 10, 100)):
         if type(value[field]) is not int or not low <= value[field] <= high:
             raise ValueError(field)
@@ -307,7 +396,7 @@ def central_sources(config):
 
 
 def standby(config):
-    return sorted({s["type"] for s in config.get("sources") or []
+    return sorted(({"file"} if file_roots(config) else set()) | {s["type"] for s in config.get("sources") or []
                    if s.get("inventory") == "standby" and s["type"] in KINDS})
 
 
@@ -332,6 +421,8 @@ class RuntimeSettings:
             if restore and isinstance(values, dict) and isinstance(values.get("inventories"), list):
                 allowed = standby(self.config)
                 values = dict(values, inventories=[k for k in values["inventories"] if k in allowed])
+                if "paths" in values:
+                    values["paths"] = [p for p in values["paths"] if permitted(p, file_roots(self.config))]
             values = validate_settings(values, self.config)
         except ValueError as exc:
             self.rejected = rev
@@ -355,16 +446,27 @@ class RuntimeSettings:
 
     def discover(self):
         sources, catalog = [], []
+        roots = file_roots(self.config)
+        docker = "ready" if "docker" in standby(self.config) else (
+            "local" if self.config.get("mode") != "central" else
+            "socket" if shutil.which("docker") else "cli")
+        self.discovery = dict(roots=roots, docker=docker, checks=[])
         try:
-            sources.extend(inputs(self.config, catalog, self.current["values"]))
+            sources.extend(inputs(self.config, catalog, self.current["values"], self.discovery))
         except (OSError, subprocess.SubprocessError) as error:
             print("Discovery failed", type(error).__name__, "Check Docker CLI and socket permissions.", file=sys.stderr)
+        values = self.current["values"]
+        if "file" in values["inventories"] and "file" not in values["disabled"]:
+            seen = {c["source"] for c in catalog}
+            for pattern in values.get("paths", []):
+                if permitted(pattern, roots):
+                    self.discovery["checks"].append(scan_logs(pattern, sources, catalog, seen))
         if len({s[0] for s in sources} | {c["source"] for c in catalog}) > 1000:
             print("Inventory exceeds 1000 aliases. Narrow the local discovery scope.", file=sys.stderr)
         return [s for s in sources if 0 < len(s[0]) <= 120 and len(s[2]) <= 80], catalog
 
 
-def inputs(config, catalog=None, settings=DEFAULTS):
+def inputs(config, catalog=None, settings=DEFAULTS, discovery=None):
     if catalog is None:
         catalog = []
     entries = list(config.get("sources") or [])
@@ -382,6 +484,8 @@ def inputs(config, catalog=None, settings=DEFAULTS):
             try:
                 yield from inventory(item, catalog)
             except (OSError, subprocess.SubprocessError) as error:
+                if discovery is not None and kind == "docker":
+                    discovery["docker"] = "failed"
                 print("Inventory unavailable", kind, type(error).__name__, "Check local permissions.", file=sys.stderr)
         elif kind == "docker" and item.get("discovery"):
             for ident, container, labels in discovered():
@@ -421,7 +525,7 @@ class Reader(threading.Thread):
     def follow_file(self, key, saved, path):
         route, origin, env, _ = self.identity
         while not self.stop.is_set():
-            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            fd = log_fd(path)
             with os.fdopen(fd, 'rb', buffering=65536) as stream:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode):
@@ -573,7 +677,7 @@ def probe(spec):
     kind, arg = spec[:2]
     try:
         if kind == "file":
-            with open(arg, "rb") as stream:
+            with os.fdopen(log_fd(arg), "rb") as stream:
                 stream.read(1)
         elif kind in ("docker", "journald"):
             cmd = (["docker", "logs", "--tail", "0", "--", arg] if kind == "docker" else
@@ -836,7 +940,7 @@ def run(path, endpoint):
                     report = spool.snapshot()
                     status, result = post(client, key, "agents/sync", {
                         "diagnostics": report,
-                        "runtime_settings": settings.report(), "health":health, "result":known_result, "updater":os.getenv("LV_UPDATER")=="1",
+                        "runtime_settings": settings.report(), "discovery": settings.discovery, "health":health, "result":known_result, "updater":os.getenv("LV_UPDATER")=="1",
                         "version": VERSION, "catalog": catalog[:1000],
                         "sources": sorted({s[0] for s in sources} | {c["source"] for c in catalog})[:1000],
                         "queued": spool.count(), "dropped": spool.get("dropped", 0)})

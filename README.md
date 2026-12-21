@@ -16,7 +16,7 @@ On Debian or Ubuntu with Python 3.10+ and systemd, use a private directory. Down
 
     sudo apt-get install wget python3 python3-yaml python3-cryptography
     mkdir -m 700 logivelle-install && cd logivelle-install
-    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.12.0/install.sh
+    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.13.0/install.sh
     sh install.sh --prepare https://logs.example.org
     # In Bash, paste the agent key at the hidden prompt.
     (umask 077; read -rsp 'Agent key: ' key && printf '%s\n' "$key" > agent.key)
@@ -59,7 +59,7 @@ Download compose.yaml and config.example.yml, or build from a checkout. Save con
     docker compose up -d
     docker compose logs -f agent
 
-On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.12.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
+On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.13.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
 
 ### Docker discovery
 
@@ -110,9 +110,31 @@ Upgrade [Logivelle](https://github.com/pokertour/Logivelle) to 0.15.0 first, the
 
 - Set the sync interval (10–30 seconds), batch size (1–50 events), default environment for sources without an explicit value and queue budget (10–100% of local capacity).
 - Disable collection by type (Docker, journald, files or syslog). Queued events continue to drain. Reducing the budget preserves queued events but new entries may be dropped while full.
-- Docker and Journald are offered when available. Syslog uses loopback UDP 5514 on Linux. For files set `allowed_files: ["/var/log/nginx/*.log"]` locally and restart once. Enabling a type activates all its standby entries. Only locally approved paths and permitted services are accessible. Associate discovered sources with streams separately.
+- Docker and Journald are offered when available. Syslog uses loopback UDP 5514 on Linux. See File discovery below for central patterns. Enabling a type activates all its standby entries. Only locally approved paths and permitted services are accessible. Associate discovered sources with streams separately.
 
-Remote settings apply live and persist in the queue database without editing config.yml. Credentials, TLS, paths, units, permissions and listening ports stay local. Invalid changes are rejected and the last valid settings remain in effect.
+Remote settings apply live and persist in the queue database without editing config.yml. Credentials, TLS, directory grants, units, permissions and listening ports stay local. Invalid changes are rejected and the last valid settings remain in effect.
+
+### Docker access
+
+On Compose use the private proxy described under Docker discovery. On Linux install the Docker CLI and point the systemd service at a restricted local Docker API proxy. For example, adapt docker-read.cfg to bind a private Unix socket accessible to the service, then use `sudo systemctl edit logivelle-agent` with:
+
+    [Service]
+    Environment=DOCKER_HOST=unix:///run/docker-read/api.sock
+
+Restart with `sudo systemctl restart logivelle-agent`. Avoid granting the docker group or mounting the raw socket into the collector. Keep the proxy private. The panel distinguishes a missing CLI, missing socket access and a failed inventory request. Enable Docker and associate only the required containers. Stopped containers can appear in inventory but readers run only while running.
+
+### File discovery
+
+With Logivelle 0.22+ and central mode, enable Files and enter up to 16 absolute patterns, one per line. Examples:
+
+    /var/log/*.log
+    /var/log/nginx/access.log
+    /var/log/syslog
+
+The wildcard applies to the filename only. Use plain ASCII filenames ending in .log or the exact names syslog, messages or secure. Hidden entries, links and archives such as app.log.1 and app.log.gz are excluded. The scan inspects at most 10,000 entries per pattern and shares a 1,000-source catalog. Check the match counts before associating a source.
+
+The default local boundary is /var/log. Existing allowed_files installations keep their old grants. To override the boundary, set a top-level `file_roots: ["/var/log", "/srv/site/logs"]` in config.yml and restart once. Use dedicated log directories only. An empty list disables remote patterns. Existing local allowed_files entries remain independent. Grant folder listing, traversal and file read access to logivelle-agent, including after rotation. In Compose mount only required folders read-only, e.g. `/var/log/nginx:/var/log/nginx:ro` under agent volumes, readable by UID 10001. Without a mount /var/log refers to the container.
+
 
 ### Legacy local inputs and remote control (without central mode)
 
@@ -177,7 +199,7 @@ Install PyYAML cryptography for managed mode or tests. Run python3 -m unittest.
 
 ## Signed enrollment and migration
 
-Upgrade Logivelle to 0.20.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.12.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
+Upgrade Logivelle to 0.20.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.13.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
 
 Existing lv_agent_ credentials continue in legacy bearer mode only on standard streams. To migrate, rotate the key of the **same host** in Administration → Agents, replace agent.key with the new lv_enroll_ token and restart within one hour. For systemd use sudoedit /etc/logivelle-agent/agent.key then sudo systemctl restart logivelle-agent. Preserve the file permissions. Rotation immediately invalidates the previous credential. For a fresh install use the enrollment token directly. Keep agent.key in place after enrollment as a stable local identifier.
 
@@ -212,7 +234,7 @@ Pausing a route clears its checkpoint on synchronization. Replay depends on upst
 
 ### Offline diagnostics and recovery
 
-Upgrade [Logivelle](https://github.com/pokertour/Logivelle) to 0.20.0 and the managed agent to 0.12.0. A previously enrolled agent uses cached settings, stream bindings and reader positions after a disconnected restart. A first installation needs a successful sync. A 401 or 403 stops collection and clears cached bindings until access is restored.
+Upgrade [Logivelle](https://github.com/pokertour/Logivelle) to 0.20.0 and the managed agent to 0.13.0. A previously enrolled agent uses cached settings, stream bindings and reader positions after a disconnected restart. A first installation needs a successful sync. A 401 or 403 stops collection and clears cached bindings until access is restored.
 
 The local queue retains the last 500 unacknowledged diagnostic transitions across restarts. Up to 40 are sent per sync, with event IDs to handle retries. Reports use fixed codes and counts without raw errors, credentials or command output. Route checks rotate through up to 200 mappings per report. Permission checks are best effort. A file hidden by directory permissions can appear missing. The first successful sync after an outage is followed by a connection recovery record on the next sync.
 
