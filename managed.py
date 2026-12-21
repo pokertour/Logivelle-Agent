@@ -18,7 +18,7 @@ from pathlib import Path
 
 import yaml
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 
 def capacity(value):
@@ -119,12 +119,93 @@ def discovered():
         yield ident, json.loads(name).lstrip("/"), json.loads(labels)
 
 
-def inputs(config):
-    for item in config["sources"]:
+def source_id(prefix, name):
+    key = prefix + ":" + name
+    if len(key) <= 120:
+        return key
+    return key[:85] + "-" + hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
+def inventory(item, catalog):
+    """Report metadata only. Never accept a command, unit or path from the server."""
+    kind = item["type"]
+    env = str(item.get("environment", ""))
+    if kind == "docker":
+        fmt = ('{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t'
+               '{{.Label "com.docker.compose.project"}}\t'
+               '{{.Label "com.docker.compose.service"}}\t'
+               '{{.Label "com.docker.compose.container-number"}}\t'
+               '{{.Label "com.docker.compose.oneoff"}}')
+        data = subprocess.check_output(["docker", "ps", "--all", "--no-trunc", "--format", fmt],
+                                       timeout=8, stderr=subprocess.DEVNULL)
+        for row in data.decode(errors="replace").splitlines():
+            parts = row.split("\t")
+            if len(parts) != 8:
+                continue
+            ident, name, image, state, project, service, number, once = parts
+            if not re.fullmatch("[0-9a-f]{64}", ident):
+                continue
+            if project and service and once.lower() != "true" and all(
+                    re.fullmatch(r"[a-zA-Z0-9_.-]+", x) for x in [project, service, number]):
+                alias = source_id("compose", f"{project}/{service}/{number}")
+            else:
+                alias = source_id("docker", name)
+            catalog.append(dict(source=alias, kind=kind, name=name[:128], image=image[:160],
+                                project=project[:100], state=state[:32]))
+            if state == "running":
+                yield alias, name, env, (kind, ident)
+    elif kind == "journald":
+        data = subprocess.check_output(["systemctl", "list-units", "--type=service", "--all",
+                                        "--no-legend", "--plain", "--no-pager"], timeout=8)
+        for row in data.decode(errors="replace").splitlines():
+            if row and row.split()[0].endswith(".service"):
+                unit = row.split()[0]
+                if unit.startswith("logivelle-agent"):
+                    continue
+                alias = source_id("unit", unit)
+                catalog.append(dict(source=alias, kind=kind, name=unit[:128]))
+                yield alias, unit, env, (kind, unit)
+    elif kind == "file":
+        for path in sorted(glob.glob(item["path"])):
+            if os.path.isfile(path) and not os.path.islink(path):
+                path = os.path.abspath(path)
+                alias = source_id("file", path)
+                catalog.append(dict(source=alias, kind=kind, name=path[-128:]))
+                yield alias, Path(path).name, env, (kind, path)
+    else:
+        raise ValueError("Invalid inventory source")
+
+
+def desired_inputs(sources, routes, rules):
+    settings = {r["id"]: r for r in rules}
+    result = set()
+    for name, label, env, spec in sources:
+        if name not in routes:
+            continue
+        rid = routes[name]
+        if spec[0] == "docker":
+            rule = settings.get(rid, {})
+            spec = (*spec, rule.get("channel", "both"), rule.get("history", 0))
+        result.add((rid, label[:128], env, spec))
+    return result
+
+
+def inputs(config, catalog=None):
+    if catalog is None:
+        catalog = []
+    entries = list(config.get("sources") or [])
+    if os.getenv("LV_DOCKER_INVENTORY") == "1" and not any(i["type"]=="docker" for i in entries):
+        entries.insert(0, {"type":"docker", "inventory":True})
+    for item in entries:
         name = item.get("name", "")
         env = str(item.get("environment", ""))
         kind = item["type"]
-        if kind == "docker" and item.get("discovery"):
+        if item.get("inventory"):
+            try:
+                yield from inventory(item, catalog)
+            except (OSError, subprocess.SubprocessError) as error:
+                print("Inventory unavailable", kind, type(error).__name__, "Check local permissions.", file=sys.stderr)
+        elif kind == "docker" and item.get("discovery"):
             for ident, container, labels in discovered():
                 alias = labels.get("logivelle.source") or "/".join(
                     labels.get("logivelle." + key, "") for key in ("application", "stream"))
@@ -176,11 +257,20 @@ class Reader(threading.Thread):
             cmd = {"file": ["tail", "-n", "0", "-F", "--", arg],
                    "docker": ["docker", "logs", "--tail", "0", "--follow", "--", arg],
                    "journald": ["journalctl", "--follow", "--lines=0", "--output=short-iso", "--unit", arg]}[kind]
-            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT if kind == "docker" else None)
+            out, err = subprocess.PIPE, None
+            if kind == "docker":
+                channel, history = spec[2:]
+                marker = "history:" + str(route) + ":" + arg
+                if history in (300, 3600, 86400) and not self.spool.get(marker, False):
+                    cmd[2:4] = ["--since", str(history) + "s"]
+                    self.spool.set(marker, True)
+                err = subprocess.STDOUT if channel == "both" else subprocess.DEVNULL
+                if channel == "stderr":
+                    out, err = subprocess.DEVNULL, subprocess.PIPE
+            self.proc = subprocess.Popen(cmd, stdout=out, stderr=err)
             if self.stop.is_set():
                 self.close()
-            for line in self.proc.stdout:
+            for line in (self.proc.stdout or self.proc.stderr):
                 if self.stop.is_set():
                     break
                 self.spool.put(route, origin, env, line)
@@ -363,7 +453,7 @@ def run(path, endpoint):
     spool = Spool(directory/"queue.sqlite", capacity(buffer.get("max_size", "500MB")),
                   origin)
     routes = spool.get("routes", {})
-    readers, retry, generations, rules = {}, {}, {}, []
+    readers, retry, generations, rules = {}, {}, {}, spool.get("last_rules", [])
     runtime = Path(os.environ["LV_RUNTIME"]) if os.getenv("LV_RUNTIME") else None
     trial = int(os.getenv("LV_TRIAL", "0"))
     probes = {}
@@ -380,11 +470,13 @@ def run(path, endpoint):
         while not stopped.is_set():
             if time.monotonic() >= next_sync:
                 next_sync = time.monotonic()+15
-                sources = []
+                sources, catalog = [], []
                 try:
-                    sources.extend(inputs(config))
+                    sources.extend(inputs(config, catalog))
                 except (OSError, subprocess.SubprocessError) as error:
                     print("Discovery failed", type(error).__name__, "Check Docker CLI and socket permissions.", file=sys.stderr)
+                if len({s[0] for s in sources} | {c["source"] for c in catalog}) > 1000:
+                    print("Inventory exceeds 1000 aliases. Narrow the local discovery scope.", file=sys.stderr)
                 sources = [s for s in sources if 0 < len(s[0]) <= 120 and len(s[2]) <= 80]
                 try:
                     with spool.lock:
@@ -437,7 +529,8 @@ def run(path, endpoint):
                         known_result = current.get("result")
                     status, result = post(client, key, "agents/sync", {
                         "health":health, "result":known_result, "updater":os.getenv("LV_UPDATER")=="1",
-                        "version": VERSION, "sources": sorted({s[0] for s in sources})[:200],
+                        "version": VERSION, "catalog": catalog[:1000],
+                        "sources": sorted({s[0] for s in sources} | {c["source"] for c in catalog})[:1000],
                         "queued": spool.count(), "dropped": spool.get("dropped", 0)})
                     if status == 200:
                         if spool.get("agent", result["agent"]) != result["agent"]:
@@ -456,6 +549,7 @@ def run(path, endpoint):
                                 (runtime/"healthy").write_text(VERSION)
                         routes = {r["source"]: r["id"] for r in rules if r["enabled"]}
                         spool.retire({r["id"] for r in rules})
+                        spool.set("last_rules", rules)
                         spool.set("routes", routes)
                     elif status in (401, 403):
                         routes = {}
@@ -465,7 +559,7 @@ def run(path, endpoint):
                         print("Sync HTTP", status, file=sys.stderr)
                 except Exception as error:
                     print("Sync delayed", type(error).__name__, file=sys.stderr)
-                desired = {(routes[name], label[:128], env, spec) for name, label, env, spec in sources if name in routes}
+                desired = desired_inputs(sources, routes, rules)
                 changes = {r["id"]:r.get("generation",0) for r in rules}
                 for identity, reader in list(readers.items()):
                     if identity not in desired or not reader.is_alive() or changes.get(identity[0]) != generations.get(identity[0]):

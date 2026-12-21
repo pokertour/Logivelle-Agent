@@ -11,6 +11,14 @@ jobs:
       - run: python3 -m unittest
       - run: docker build -t logivelle-agent . && docker run --rm logivelle-agent --help
       - run: docker run --rm --entrypoint python3 -v "$PWD/test_identity.py:/opt/logivelle/test_identity.py:ro" -w /opt/logivelle logivelle-agent -m unittest test_identity
+      - name: Check label-free discovery through the private proxy
+        run: |
+          export DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
+          export COMPOSE_FILE=compose.yaml:compose.docker.yaml
+          trap 'docker compose down' EXIT
+          docker compose up -d docker-read
+          network=$(docker inspect "$(docker compose ps -q docker-read)" --format '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}')
+          docker run --rm --network "$network" -e DOCKER_HOST=tcp://docker-read:2375 --entrypoint python3 -w /opt/logivelle logivelle-agent -c 'from managed import inputs; c=[]; r=list(inputs({"sources":[{"type":"docker","inventory":True}]},c)); assert any("docker-read" in x["name"] for x in c); assert r'
       - name: Follow a temporary systemd unit
         run: |
           sudo systemd-run --unit=logivelle-smoke --collect /bin/sh -c 'sleep 3; echo logivelle-journal-test; sleep 2'

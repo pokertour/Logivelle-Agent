@@ -53,3 +53,38 @@ class PermissionsTest(unittest.TestCase):
         self.assertEqual(probe(("journald", "ssh.service")), "denied")
         run.return_value.stderr = b""
         self.assertIsNone(probe(("journald", "ssh.service")))
+
+class InventoryTest(unittest.TestCase):
+    @patch("managed.subprocess.check_output")
+    def test_inventory_and_consent(self, read):
+        from managed import desired_inputs
+        config = {"sources":[{"type":"docker","inventory":True}]}
+        catalog = []
+        def discover(ident):
+            read.return_value = (ident*64+"\tshop-api\tphp:8\trunning\tshop\tapi\t1\tFalse\n").encode()
+            return list(inputs(config,catalog))
+        first = discover("a")
+        self.assertEqual(desired_inputs(first,{},[]),set())
+        second = discover("b")
+        self.assertEqual(first[0][0], second[0][0])
+        self.assertEqual(catalog[0]["image"],"php:8")
+        self.assertEqual(desired_inputs(second,{"compose:shop/api/1":7},[{"id":7,"channel":"stderr","history":300}]),
+                         {(7,"shop-api","",("docker","b"*64,"stderr",300))})
+
+    @patch.dict("os.environ",{"LV_DOCKER_INVENTORY":"1"})
+    @patch("managed.subprocess.check_output")
+    def test_stopped_container_is_visible_without_starting_reader(self, read):
+        read.return_value = ("a"*64+"\tdb\tpostgres:17\texited\t\t\t\t\n").encode()
+        catalog=[]
+        self.assertEqual(list(inputs({"sources":[]},catalog)),[])
+        self.assertEqual(catalog[0]["source"], "docker:db")
+
+    def test_inventory_ignores_file_symlinks(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            first=Path(d)/"web.log"
+            first.touch()
+            (Path(d)/"link.log").symlink_to(first)
+            catalog=[]
+            list(inputs({"sources":[{"type":"file","inventory":True,"path":d+"/*.log"}]},catalog))
+            self.assertEqual([x["name"] for x in catalog],[str(first)])

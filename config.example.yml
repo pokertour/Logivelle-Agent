@@ -22,3 +22,11 @@ sources:
   # - type: docker
   #   name: cache
   #   container: redis
+  # Inventory only. Enable the local sources you want admins to see.
+  # - type: docker
+  #   inventory: true
+  # - type: journald
+  #   inventory: true
+  # - type: file
+  #   inventory: true
+  #   path: /var/log/nginx/*.log

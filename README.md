@@ -14,7 +14,7 @@ On Debian or Ubuntu with Python 3.10+ and systemd, use a private directory. Down
 
     sudo apt-get install wget python3 python3-yaml python3-cryptography
     mkdir -m 700 logivelle-install && cd logivelle-install
-    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.6.0/install.sh
+    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.7.0/install.sh
     sh install.sh --prepare
     # Edit server.url and sources. Keep server.token_file unchanged.
     nano config.yml
@@ -64,14 +64,37 @@ Download compose.yaml and config.example.yml, or build from a checkout. Save con
     docker compose up -d
     docker compose logs -f agent
 
-On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.6.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
+On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.7.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
 
 ### Docker discovery
 
-Enable the docker discovery entry under sources. When running inside Docker, opt in to socket access using the override below. A read-only socket mount does **not** prevent privileged Docker API calls. Only use it on a trusted host. A restricted Docker endpoint with list, inspect and logs permissions is preferable.
+With [Logivelle 0.13+](https://github.com/pokertour/Logivelle#managed-source-inventory), use the Docker override below alongside compose.yaml and docker-read.cfg. If you have no existing Docker source, this override enables inventory automatically. For an existing label-based installation, replace the Docker discovery entry with the inventory entry below to switch modes. Keep the previous aliases until their queues are empty.
 
     export DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
     docker compose -f compose.yaml -f compose.docker.yaml up -d
+
+The agent connects to a private HAProxy endpoint. Only the proxy mounts the Docker socket. It permits GET and HEAD for version, ping, container listing, inspection and logs. A read-only socket mount by itself does not restrict Docker API operations. Inspection can expose environment variables to the agent. Treat the proxy and agent as trusted, keep this network isolated and never publish port 2375.
+
+For a systemd installation, install the Docker CLI and provide access to a restricted Docker endpoint via DOCKER_HOST in a service override. Direct Docker group membership grants host-level privileges. Select only the local inventories you intend to expose in config.yml, then restart the agent once.
+
+    sources:
+      - type: docker
+        inventory: true
+      - type: journald
+        inventory: true
+      - type: file
+        inventory: true
+        path: /var/log/nginx/*.log
+
+Journald inventory requires systemctl and permission to read the journal (usually the systemd-journal group). Files require directory traversal and read permissions. Use a separate trusted glob for Apache or Laravel logs. Never point a glob at a directory writable by untrusted users. Avoid overlapping globs and Docker entries.
+
+Every 15 seconds, the agent reports up to 1000 source aliases and selected metadata. Docker includes stopped containers, image names, state and Compose projects. No new reader starts before the instance administrator associates a source under **Administration → Agents**. Previously approved routes continue during server outages. Compose identities use the project, service and replica number, with container name as fallback. Reusing an identity reuses its authorization. Missing sources retain their mappings. Ignored sources remain hidden until restored.
+
+The default reads new lines only. Docker routes can request 5 minutes, 1 hour or 24 hours once per route and container ID, with stdout, stderr or both. Docker merges output for TTY containers. The initial window is best effort, not a durable cursor. Recreating a route may replay data. Select a logging driver supported by docker logs.
+
+### Legacy label-based discovery
+
+Use `discovery: true` instead of `inventory: true` for explicitly labeled containers.
 
 Example service labels on a monitored application:
 
@@ -149,7 +172,7 @@ Install PyYAML cryptography for managed mode or tests. Run python3 -m unittest.
 
 ## Signed enrollment and migration
 
-Upgrade Logivelle to 0.9.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.6.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
+Upgrade Logivelle to 0.9.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.7.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
 
 Existing lv_agent_ credentials continue in legacy bearer mode only on standard streams. To migrate, rotate the key of the **same host** in Administration → Agents, replace agent.key with the new lv_enroll_ token and restart within one hour. For systemd use sudoedit /etc/logivelle-agent/agent.key then sudo systemctl restart logivelle-agent. Preserve the file permissions. Rotation immediately invalidates the previous credential. For a fresh install use the enrollment token directly. Keep agent.key in place after enrollment as a stable local identifier.
 

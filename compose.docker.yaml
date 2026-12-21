@@ -1,6 +1,23 @@
 services:
   agent:
+    environment:
+      LV_DOCKER_INVENTORY: "1"
+      DOCKER_HOST: tcp://docker-read:2375
+    networks: [default, inventory]
+    depends_on: [docker-read]
+  docker-read:
+    image: haproxy:3.2-alpine
+    restart: unless-stopped
+    user: "65534:65534"
     group_add:
       - "${DOCKER_GID:?Set DOCKER_GID to the socket group ID}"
+    networks: [inventory]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./docker-read.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+networks:
+  inventory:
+    internal: true
