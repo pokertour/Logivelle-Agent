@@ -21,7 +21,7 @@ from pathlib import Path
 
 import yaml
 
-VERSION = "0.10.0"
+VERSION = "0.11.0"
 
 
 def capacity(value):
@@ -42,8 +42,12 @@ class Spool:
             CREATE TABLE IF NOT EXISTS queue(id INTEGER PRIMARY KEY, route INTEGER,
                 origin TEXT, env TEXT, line TEXT, size INTEGER);
             CREATE INDEX IF NOT EXISTS route_idx ON queue(route,id);
+            CREATE TABLE IF NOT EXISTS diagnostics(uid TEXT PRIMARY KEY, at INTEGER,
+                route INTEGER, kind TEXT, code TEXT, count INTEGER);
             CREATE TABLE IF NOT EXISTS state(name TEXT PRIMARY KEY, value TEXT);
         """)
+        if "queued_at" not in {col[1] for col in self.db.execute("PRAGMA table_info(queue)")}:
+            self.db.execute("ALTER TABLE queue ADD COLUMN queued_at INTEGER")
         if self.get("owner", owner) != owner:
             raise ValueError("Use a separate spool for each server and agent")
         self.set("owner", owner)
@@ -74,9 +78,52 @@ class Spool:
             if len(line.encode()) > 65536 or self.used + size > self.limit:
                 self.drop()
                 return
-            self.db.execute("INSERT INTO queue(route,origin,env,line,size) VALUES(?,?,?,?,?)",
-                            (route, origin, env, line, size))
+            self.db.execute("INSERT INTO queue(route,origin,env,line,size,queued_at) VALUES(?,?,?,?,?,?)",
+                            (route, origin, env, line, size, int(time.time())))
             self.used += size
+
+    def transition(self, topic, status, route=0, kind="agent", count=0):
+        """Only persist state changes. Never forward a command, exception or log line."""
+        name = f"diagnostic:{topic}:{route}"
+        with self.lock, self.db:
+            row = self.db.execute("SELECT value FROM state WHERE name=?", (name,)).fetchone()
+            if row and json.loads(row[0]) == status:
+                return
+            self.db.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (name, json.dumps(status)))
+            if topic == "connection" and status == "online" and row:
+                high = self.db.execute("SELECT max(id) FROM queue").fetchone()[0]
+                if high:
+                    self.db.execute("INSERT OR REPLACE INTO state VALUES('backlog',?)", (json.dumps([high,0]),))
+            if not row and status in ("online", "normal", "running", "drained"):
+                return
+            self.db.execute("INSERT INTO diagnostics VALUES(?,?,?,?,?,?)",
+                            (secrets.token_hex(16), int(time.time()), route, kind, status, count))
+            self.db.execute("DELETE FROM diagnostics WHERE rowid <= (SELECT rowid FROM diagnostics ORDER BY rowid DESC LIMIT 1 OFFSET 500)")
+
+    def snapshot(self):
+        now = int(time.time())
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM diagnostics ORDER BY rowid LIMIT 40").fetchall()
+            oldest = self.db.execute("SELECT queued_at FROM queue ORDER BY id LIMIT 1").fetchone()
+            used, limit = self.used, self.limit
+        previous = self.get("buffer_sample", [now, used])
+        elapsed = now - previous[0]
+        if elapsed >= 60 or elapsed < 0 or not self.get("buffer_sample", None):
+            self.set("buffer_sample", [now, used])
+        growth = used - previous[1]
+        eta = (max(0, limit-used)*elapsed//growth if growth > 0 and elapsed >= 5 else None)
+        dropped = self.get("dropped", 0)
+        return dict(events=[dict(zip(("uid","at","route","kind","code","count"), row)) for row in rows],
+                    oldest=oldest[0] if oldest else None, eta=min(eta, 2147483647) if eta is not None else None,
+                    lost=max(0,dropped-self.get("reported_drops",0)), total=dropped)
+
+    def acknowledge(self, report, receipt):
+        expected = report["events"][-1]["uid"] if report["events"] else "empty"
+        if receipt != expected:
+            return
+        with self.lock, self.db:
+            self.db.executemany("DELETE FROM diagnostics WHERE uid=?", [(e["uid"],) for e in report["events"]])
+            self.db.execute("INSERT OR REPLACE INTO state VALUES('reported_drops',?)",(report["total"],))
 
     def count(self):
         with self.lock:
@@ -101,6 +148,18 @@ class Spool:
                 self.drop(len(rows))
             self.db.executemany("DELETE FROM queue WHERE id=?", [(r[0],) for r in rows])
             self.used -= sum(r[4] for r in rows)
+            replay = self.db.execute("SELECT value FROM state WHERE name='backlog'").fetchone()
+            if replay:
+                high, sent = json.loads(replay[0])
+                if not rejected:
+                    sent += sum(r[0] <= high for r in rows)
+                if self.db.execute("SELECT 1 FROM queue WHERE id<=? LIMIT 1", (high,)).fetchone():
+                    self.db.execute("UPDATE state SET value=? WHERE name='backlog'", (json.dumps([high,sent]),))
+                else:
+                    self.db.execute("DELETE FROM state WHERE name='backlog'")
+                    if sent:
+                        self.db.execute("INSERT INTO diagnostics VALUES(?,?,?,?,?,?)",
+                                        (secrets.token_hex(16), int(time.time()), 0, "agent", "drained", sent))
 
     def retire(self, valid):
         with self.lock, self.db:
@@ -675,6 +734,7 @@ def run(path, endpoint):
     probes = {}
     diagnostics = {}
     last_status = {}
+    first_sync = True
     print("Logivelle Agent", VERSION, "starting managed collection", file=sys.stderr)
     healthy_syncs = 0
     known_result = None
@@ -691,36 +751,49 @@ def run(path, endpoint):
                     with spool.lock:
                         sizes = dict(spool.db.execute("SELECT route,count(*) FROM queue GROUP BY route"))
                     health = []
-                    for rule in rules[:200]:
+                    # Rotate coverage on hosts with more than 200 routes per report.
+                    start = spool.get("health_offset", 0) % max(len(rules),1)
+                    for rule in (rules[start:]+rules[:start])[:200]:
                         rid = rule["id"]
                         matches = [s for s in sources if s[0] == rule["source"]]
                         workers = [r for k, r in readers.items() if k[0] == rid and r.is_alive()]
                         status = "running"
-                        if not rule["enabled"]:
+                        source_type = {"file":"file","unit":"journald","compose":"docker","docker":"docker"}.get(rule["source"].split(":")[0],"unknown")
+                        values = settings.current["values"]
+                        if (not rule["enabled"] or source_type in values["disabled"] or
+                            (config.get("mode")=="central" and source_type!="unknown" and source_type not in values["inventories"])):
                             status = "paused"
                         elif not matches:
                             status = "missing"
                         elif any(s[3][0]=="file" and not os.access(s[3][1],os.R_OK) for s in matches):
                             status = "denied"
+                        elif first_sync or not any(k[0] == rid for k in readers):
+                            # This source was just discovered. Readers start after the sync.
+                            continue
                         elif len(workers) < len(matches):
                             status = "unavailable"
                         elif rid in retry:
                             status = "delayed"
                         revision = rule.get("probe", 0)
                         if revision and rule["enabled"] and probes.get(rid, (0,))[0] != revision:
+                            for match in matches:
+                                diagnostics.pop(match[3], None)
                             problem = next((error for match in matches if (error := probe(match[3]))), None)
                             probes[rid] = (revision, problem)
-                        if revision and rid in probes and probes[rid][1] and status == "running":
+                        if revision and rid in probes and probes[rid][1] and status == "running" and probes[rid][0] == revision:
                             status = probes[rid][1]
+                            probes[rid] = (revision, None)
                         # A running journalctl can silently see only its own user.
                         if rule["enabled"] and matches:
                             first = matches[0][3]
-                            if first[0] == "journald":
+                            if first[0] == "journald" or (first[0] == "docker" and status == "unavailable"):
                                 cached = diagnostics.get(first)
                                 if not cached or cached[0] < time.monotonic():
                                     cached = diagnostics[first] = (time.monotonic()+60, probe(first))
                                 if cached[1]:
                                     status = cached[1]
+                        kind = matches[0][3][0] if matches else source_type
+                        spool.transition("source", status, rid, kind)
                         if last_status.get(rid) != status:
                             last_status[rid] = status
                             hint = ""
@@ -736,7 +809,11 @@ def run(path, endpoint):
                     if runtime:
                         current = json.loads((runtime/"state.json").read_text()) if (runtime/"state.json").exists() else {}
                         known_result = current.get("result")
+                    percent = spool.used * 100 // max(1, spool.limit)
+                    spool.transition("buffer", "critical" if percent >= 90 else "warning" if percent >= 75 else "normal")
+                    report = spool.snapshot()
                     status, result = post(client, key, "agents/sync", {
+                        "diagnostics": report,
                         "runtime_settings": settings.report(), "health":health, "result":known_result, "updater":os.getenv("LV_UPDATER")=="1",
                         "version": VERSION, "catalog": catalog[:1000],
                         "sources": sorted({s[0] for s in sources} | {c["source"] for c in catalog})[:1000],
@@ -744,6 +821,10 @@ def run(path, endpoint):
                     if status == 200:
                         if spool.get("agent", result["agent"]) != result["agent"]:
                             sys.exit("This spool belongs to another agent")
+                        if len(rules)>200:
+                            spool.set("health_offset",(start+200)%len(rules))
+                        spool.acknowledge(report, result.get("diagnostic_receipt"))
+                        spool.transition("connection", "online")
                         spool.set("agent", result["agent"])
                         if settings.apply(result.get("runtime_settings")):
                             sources, catalog = settings.discover()
@@ -764,13 +845,17 @@ def run(path, endpoint):
                         spool.set("last_rules", rules)
                         spool.set("routes", routes)
                     elif status in (401, 403):
+                        spool.transition("connection", "unauthorized")
                         routes = {}
                         spool.set("routes", routes)
                         print("Agent authentication rejected. Check clock, enrollment expiry, key and stream policy.", file=sys.stderr)
                     else:
+                        spool.transition("connection", "offline")
                         print("Sync HTTP", status, file=sys.stderr)
                 except Exception as error:
+                    spool.transition("connection", "offline")
                     print("Sync delayed", type(error).__name__, file=sys.stderr)
+                first_sync = False
                 fallback = settings.current["values"]["environment"]
                 desired = desired_inputs([(a,b,c or fallback,d) for a,b,c,d in sources], routes, rules)
                 changes = {r["id"]:r.get("generation",0) for r in rules}
@@ -786,10 +871,10 @@ def run(path, endpoint):
                     inactive.update(KINDS - set(settings.current["values"]["inventories"]))
                 active_ids = set(routes.values())
                 with spool.lock, spool.db:
-                    for (key,) in spool.db.execute("SELECT name FROM state WHERE name LIKE 'cursor:%'").fetchall():
-                        _, rid, kind, _ = key.split(":")
+                    for (cursor_key,) in spool.db.execute("SELECT name FROM state WHERE name LIKE 'cursor:%'").fetchall():
+                        _, rid, kind, _ = cursor_key.split(":")
                         if int(rid) not in active_ids or kind in inactive:
-                            spool.db.execute("DELETE FROM state WHERE name=?", (key,))
+                            spool.db.execute("DELETE FROM state WHERE name=?", (cursor_key,))
                 for identity in desired - readers.keys():
                     readers[identity] = Reader(spool, identity)
                     readers[identity].start()

@@ -16,7 +16,7 @@ On Debian or Ubuntu with Python 3.10+ and systemd, use a private directory. Down
 
     sudo apt-get install wget python3 python3-yaml python3-cryptography
     mkdir -m 700 logivelle-install && cd logivelle-install
-    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.10.0/install.sh
+    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.11.0/install.sh
     sh install.sh --prepare https://logs.example.org
     # In Bash, paste the agent key at the hidden prompt.
     (umask 077; read -rsp 'Agent key: ' key && printf '%s\n' "$key" > agent.key)
@@ -59,7 +59,7 @@ Download compose.yaml and config.example.yml, or build from a checkout. Save con
     docker compose up -d
     docker compose logs -f agent
 
-On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.10.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
+On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.11.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
 
 ### Docker discovery
 
@@ -177,7 +177,7 @@ Install PyYAML cryptography for managed mode or tests. Run python3 -m unittest.
 
 ## Signed enrollment and migration
 
-Upgrade Logivelle to 0.9.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.10.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
+Upgrade Logivelle to 0.9.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.11.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
 
 Existing lv_agent_ credentials continue in legacy bearer mode only on standard streams. To migrate, rotate the key of the **same host** in Administration → Agents, replace agent.key with the new lv_enroll_ token and restart within one hour. For systemd use sudoedit /etc/logivelle-agent/agent.key then sudo systemctl restart logivelle-agent. Preserve the file permissions. Rotation immediately invalidates the previous credential. For a fresh install use the enrollment token directly. Keep agent.key in place after enrollment as a stable local identifier.
 
@@ -209,3 +209,13 @@ Managed Agent 0.10+ saves the read position and queued record in one SQLite tran
 - Docker uses timestamps with per-message counts at the inclusive boundary. The same container can keep emitting identical messages. Stable route and origin names allow replay across container replacements. An explicit history window applies to each new container ID. Old container logs must still exist to read them.
 
 Pausing a route clears its checkpoint on synchronization. Replay depends on upstream retention, stable timestamps and available queue capacity. A full queue or an oversized line advances the checkpoint and counts a drop. These checkpoints prevent replay duplicates at the reader. A lost HTTP acknowledgement can still cause delivery duplicates.
+
+### Offline diagnostics and recovery
+
+Upgrade [Logivelle](https://github.com/pokertour/Logivelle) to 0.16.0 and the managed agent to 0.11.0. A previously enrolled agent uses cached settings, stream bindings and reader positions after a disconnected restart. A first installation needs a successful sync. A 401 or 403 stops collection and clears cached bindings until access is restored.
+
+The local queue retains the last 500 unacknowledged diagnostic transitions across restarts. Up to 40 are sent per sync, with event IDs to handle retries. Reports use fixed codes and counts without raw errors, credentials or command output. Route checks rotate through up to 200 mappings per report. Permission checks are best effort. A file hidden by directory permissions can appear missing. The first successful sync after an outage is followed by a connection recovery record on the next sync.
+
+In **Administration → Agents** expand the host and inspect its history. Run a diagnostic on a mapped source for access checks. Use the suggested commands on the host after reviewing the permissions they grant. The buffer panel includes the oldest queued timestamp when known, losses since the previous acknowledgement and a rough forecast based on recent net growth. Entries queued before this upgrade have no timestamp.
+
+**Upgrading from 0.10.0**. A cursor could overwrite the in-memory sync credential and cause authentication failures. If remote updates are unavailable, rerun the new Linux installer in a fresh directory without --prepare, or recreate the Compose service with the new image. Keep the existing identity, bootstrap file and data volume. No key rotation is required for this fix.

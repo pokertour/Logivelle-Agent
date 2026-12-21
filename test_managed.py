@@ -39,6 +39,63 @@ class ManagedTest(unittest.TestCase):
         self.assertEqual(post.call_args.args[3]["logs"], ["sample"])
         self.assertEqual(self.queue.count(), 0)
 
+    def test_outage_and_diagnostic_receipts(self):
+        self.queue.transition("source","denied",4,"file")
+        self.queue.transition("connection","offline")
+        self.queue.put(4,"web","prod",b"private message")
+        self.queue.put(4,"web","prod",b"x"*1001)
+        self.queue.db.close()
+        self.queue = Spool(self.path,1000,"test")
+        self.queue.transition("source","denied",4,"file")
+        first = self.queue.snapshot()
+        self.assertEqual(first["lost"],1)
+        self.assertTrue(first["oldest"])
+        self.assertNotIn("private message",str(first))
+        self.assertEqual([e["code"] for e in first["events"]],["denied","offline"])
+        self.queue.acknowledge(first,"wrong-ack")
+        self.assertEqual(first["events"],self.queue.snapshot()["events"])
+        self.queue.transition("connection","online")
+        self.queue.transition("source","running",4,"file")
+        self.queue.remove(self.queue.batch(4))
+        self.queue.acknowledge(first,first["events"][-1]["uid"])
+        second = self.queue.snapshot()
+        self.assertEqual(second["lost"],0)
+        self.assertEqual([e["code"] for e in second["events"]],["online","running","drained"])
+        self.assertEqual(second["events"][-1]["count"],1)
+
+    @patch("managed.signal.signal")
+    @patch("managed.os.umask")
+    def test_existing_cursor_never_overwrites_credential(self, *_):
+        import json
+        from pathlib import Path
+        import managed
+        root = Path(self.path).parent
+        token = "lv_agent_"+"a"*64
+        (root/"token").write_text(token)
+        (root/"config").write_text(json.dumps({"server":{"url":"test","token_file":str(root/"token")},
+                                               "buffer":{"directory":str(root)}}))
+        q = Spool(root/"queue.sqlite",10000,"test")
+        q.set("cursor:5:file:example",{"offset":100})
+        q.set("routes",{"app":5})
+        q.put(5,"web","prod",b"offline")
+        q.db.close()
+        with patch("managed.post",side_effect=[(503,{}),(201,{"accepted":1})]) as send, \
+             patch("managed.threading.Event.wait",side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                managed.run(root/"config",lambda url:None)
+        self.assertEqual([call.args[1] for call in send.call_args_list],[token,token])
+
+    def test_estimate_and_bound(self):
+        with patch("managed.time.time",return_value=100):
+            self.assertIsNone(self.queue.snapshot()["eta"])
+        self.queue.put(5,"a","",b"a"*435)
+        with patch("managed.time.time",return_value=110):
+            self.assertEqual(self.queue.snapshot()["eta"],10)
+        for i in range(510):
+            self.queue.transition("source","missing",i,"file")
+        self.assertEqual(len(self.queue.snapshot()["events"]),40)
+        self.assertEqual(self.queue.db.execute("SELECT count(*) FROM diagnostics").fetchone()[0],500)
+
     def test_bound_and_route_removal(self):
         self.assertEqual(capacity("1MB"), 1048576)
         self.queue.put(1, "api", "", b"x"*1000)
