@@ -70,7 +70,7 @@ With [Logivelle 0.15+](https://github.com/pokertour/Logivelle#managed-source-inv
 
 The agent connects to a private HAProxy endpoint. Only the proxy mounts the Docker socket. It permits GET and HEAD for version, ping, container listing, inspection and logs. A read-only socket mount by itself does not restrict Docker API operations. Inspection can expose environment variables to the agent. Treat the proxy and agent as trusted, keep this network isolated and never publish port 2375.
 
-For a systemd installation, install the Docker CLI and provide access to a restricted Docker endpoint via DOCKER_HOST in a service override. Direct Docker group membership grants host-level privileges. Restart once, then enable Docker in Logivelle. The following example is for legacy installations without central mode only.
+For a native installation see [Docker with systemd](#docker-with-systemd). The following example is for legacy installations without central mode only.
 
     sources:
       - type: docker
@@ -116,12 +116,36 @@ Remote settings apply live and persist in the queue database without editing con
 
 ### Docker access
 
-On Compose use the private proxy described under Docker discovery. On Linux install the Docker CLI and point the systemd service at a restricted local Docker API proxy. For example, adapt docker-read.cfg to bind a private Unix socket accessible to the service, then use `sudo systemctl edit logivelle-agent` with:
+#### Docker with systemd
 
-    [Service]
-    Environment=DOCKER_HOST=unix:///run/docker-read/api.sock
+For a native Linux installation, check that the Docker CLI is installed on the agent host. Prefer a private, restricted Docker API proxy. If you already have one, set `DOCKER_HOST` to its actual endpoint and grant access to that endpoint only.
 
-Restart with `sudo systemctl restart logivelle-agent`. Avoid granting the docker group or mounting the raw socket into the collector. Keep the proxy private. The panel distinguishes a missing CLI, missing socket access and a failed inventory request. Enable Docker and associate only the required containers. Stopped containers can appear in inventory but readers run only while running.
+For direct access to a **rootful Docker daemon**, verify the socket and its group first:
+
+```bash
+command -v docker
+stat -c '%A %U:%G %n' /var/run/docker.sock
+sudo systemctl edit logivelle-agent.service
+```
+
+Only use the following override on a trusted host where the socket belongs to the docker group. This grants the service root-equivalent Docker access. It does not add the account to the group for other sessions. Paste the block above the editor's discard marker, replacing any previous Docker endpoint:
+
+```ini
+[Service]
+Environment=DOCKER_HOST=unix:///var/run/docker.sock
+SupplementaryGroups=docker
+```
+
+Save the override and reload the service:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart logivelle-agent
+sudo systemctl is-active logivelle-agent
+sudo journalctl -u logivelle-agent -n 30 --no-pager
+```
+
+In **Administration → Agents → Collector settings**, enable Docker, apply the revision and wait for sync. Associate each required container with a stream. Only running containers start readers. If Docker remains unavailable, check the CLI, socket ownership and service logs. For rootless Docker use the actual user socket and its permissions. Compose installations use the private proxy override instead of this systemd configuration.
 
 ### File discovery
 
