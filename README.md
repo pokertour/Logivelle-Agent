@@ -16,7 +16,7 @@ On Debian or Ubuntu with Python 3.10+ and systemd, use a private directory. Down
 
     sudo apt-get install wget python3 python3-yaml python3-cryptography
     mkdir -m 700 logivelle-install && cd logivelle-install
-    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.11.0/install.sh
+    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.12.0/install.sh
     sh install.sh --prepare https://logs.example.org
     # In Bash, paste the agent key at the hidden prompt.
     (umask 077; read -rsp 'Agent key: ' key && printf '%s\n' "$key" > agent.key)
@@ -59,7 +59,7 @@ Download compose.yaml and config.example.yml, or build from a checkout. Save con
     docker compose up -d
     docker compose logs -f agent
 
-On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.11.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
+On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.12.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
 
 ### Docker discovery
 
@@ -139,7 +139,7 @@ Allow the exact aliases web-errors, nginx.service, ssh.service and local-syslog 
 ### Delivery semantics
 
 - A single process uses one reader per active input. It polls for changes every 15 seconds. The admin snapshot marks an agent offline after 90 seconds. Detected sources are advertised aliases, not a guarantee of successful delivery. Up to 1000 aliases and 200 route health reports are sent. Check service logs for input errors.
-- Each line is saved in local SQLite before delivery. Backlogged logs are sent in groups of up to 50. Accepted or intentionally filtered data leaves the queue. Lost acknowledgements may cause duplicates. The local queue contains raw data before server redaction. Restrict its permissions and use encrypted storage as appropriate.
+- Each line is saved in local SQLite before delivery. Backlogged logs are sent in groups of up to 50. Accepted or intentionally filtered data leaves the queue. With Logivelle 0.20+ and managed agent 0.12+, retries reuse a persistent batch ID and body across restarts. The server remembers receipts for seven days per route. Older servers, longer outages and upstream replays can still produce duplicates. The local queue contains raw data before server redaction. Restrict its permissions and use encrypted storage as appropriate.
 - After an initial sync, cached routes work during outages and across restarts. A full buffer rejects new lines. The configured size bounds estimated queued data, not SQLite file overhead. Oversized lines above 64 KiB, permanently rejected individual entries (413/422) and removed routes increment the discarded counter. Check this counter and free disk space.
 - New routes start live unless Docker history is configured. Managed readers resume from local checkpoints. The queue protects data already committed to disk. Data removed upstream before replay, produced before discovery or written during an intentional pause may be missed. UDP has no delivery guarantee. Use a protected network. HTTPS is required outside loopback and redirects are refused.
 
@@ -177,7 +177,7 @@ Install PyYAML cryptography for managed mode or tests. Run python3 -m unittest.
 
 ## Signed enrollment and migration
 
-Upgrade Logivelle to 0.9.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.11.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
+Upgrade Logivelle to 0.20.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.12.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
 
 Existing lv_agent_ credentials continue in legacy bearer mode only on standard streams. To migrate, rotate the key of the **same host** in Administration → Agents, replace agent.key with the new lv_enroll_ token and restart within one hour. For systemd use sudoedit /etc/logivelle-agent/agent.key then sudo systemctl restart logivelle-agent. Preserve the file permissions. Rotation immediately invalidates the previous credential. For a fresh install use the enrollment token directly. Keep agent.key in place after enrollment as a stable local identifier.
 
@@ -208,11 +208,11 @@ Managed Agent 0.10+ saves the read position and queued record in one SQLite tran
 - Journald uses the last journal cursor for each unit. Keep persistent journal storage long enough to cover outages. Vacuumed entries cannot be recovered.
 - Docker uses timestamps with per-message counts at the inclusive boundary. The same container can keep emitting identical messages. Stable route and origin names allow replay across container replacements. An explicit history window applies to each new container ID. Old container logs must still exist to read them.
 
-Pausing a route clears its checkpoint on synchronization. Replay depends on upstream retention, stable timestamps and available queue capacity. A full queue or an oversized line advances the checkpoint and counts a drop. These checkpoints prevent replay duplicates at the reader. A lost HTTP acknowledgement can still cause delivery duplicates.
+Pausing a route clears its checkpoint on synchronization. Replay depends on upstream retention, stable timestamps and available queue capacity. A full queue pauses checkpointed readers until a later sync. Keep enough history upstream for recovery. Oversized lines, lines larger than the entire buffer and UDP overflow can still be dropped. These checkpoints prevent replay duplicates at the reader. A lost HTTP acknowledgement can still cause delivery duplicates.
 
 ### Offline diagnostics and recovery
 
-Upgrade [Logivelle](https://github.com/pokertour/Logivelle) to 0.16.0 and the managed agent to 0.11.0. A previously enrolled agent uses cached settings, stream bindings and reader positions after a disconnected restart. A first installation needs a successful sync. A 401 or 403 stops collection and clears cached bindings until access is restored.
+Upgrade [Logivelle](https://github.com/pokertour/Logivelle) to 0.20.0 and the managed agent to 0.12.0. A previously enrolled agent uses cached settings, stream bindings and reader positions after a disconnected restart. A first installation needs a successful sync. A 401 or 403 stops collection and clears cached bindings until access is restored.
 
 The local queue retains the last 500 unacknowledged diagnostic transitions across restarts. Up to 40 are sent per sync, with event IDs to handle retries. Reports use fixed codes and counts without raw errors, credentials or command output. Route checks rotate through up to 200 mappings per report. Permission checks are best effort. A file hidden by directory permissions can appear missing. The first successful sync after an outage is followed by a connection recovery record on the next sync.
 

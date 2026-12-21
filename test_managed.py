@@ -190,3 +190,59 @@ class SettingsTest(unittest.TestCase):
             settings.apply(dict(revision=4,values=DEFAULTS))
             self.assertEqual(queue.limit,1000)
             queue.db.close()
+
+class ResilienceTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = directory.name+"/queue.db"
+        self.q = Spool(self.path, 100000, "test")
+        self.addCleanup(lambda: self.q.db.close())
+
+    @patch("managed.post")
+    def test_lost_ack_restart_and_changed_batch_limit(self, post):
+        for _ in range(2):
+            self.q.put(1, "api", "", b"same")
+        post.side_effect = TimeoutError()
+        with self.assertRaises(TimeoutError):
+            deliver(None, "", self.q, 1)
+        original = post.call_args.args[3]
+        self.q.db.close()
+        self.q = Spool(self.path, 100000, "test")
+        self.q.put(1, "api", "", b"same")
+        post.side_effect = None
+        post.return_value = (429, {})
+        with self.assertRaises(RuntimeError):
+            deliver(None, "", self.q, 1, 1)
+        post.return_value = (201, {"accepted": 1, "excluded": 1})
+        deliver(None, "", self.q, 1, 1)
+        self.assertEqual(post.call_args.args[3], original)
+        self.assertEqual(self.q.count(), 1)
+        post.return_value = (201, {"accepted": 1})
+        deliver(None, "", self.q, 1)
+        self.assertNotEqual(post.call_args.args[3]["delivery_id"], original["delivery_id"])
+        self.assertEqual(self.q.used, 0)
+
+    def test_full_buffer_defers_checkpoint(self):
+        self.q.limit = 120
+        self.q.put(1, "api", "", b"a", ("cursor", 1))
+        with self.assertRaises(BufferError):
+            self.q.put(1, "api", "", b"b", ("cursor", 2))
+        self.assertEqual(self.q.get("cursor", None), 1)
+        self.q.remove(self.q.batch(1))
+        self.q.put(1, "api", "", b"b", ("cursor", 2))
+        self.assertEqual(self.q.get("cursor", None), 2)
+        self.assertEqual(self.q.get("dropped", 0), 0)
+
+    def test_disk_full_rolls_back_cursor_and_queue(self):
+        import sqlite3
+        pages = self.q.db.execute("PRAGMA page_count").fetchone()[0]
+        self.q.db.execute(f"PRAGMA max_page_count={pages}")
+        with self.assertRaises(sqlite3.OperationalError) as failure:
+            self.q.put(1, "api", "", b"x"*64000, ("cursor", 1))
+        self.assertEqual(failure.exception.sqlite_errorcode, sqlite3.SQLITE_FULL)
+        self.assertEqual(self.q.used, 0)
+        self.assertIsNone(self.q.get("cursor", None))
+        self.q.db.execute("PRAGMA max_page_count=10000")
+        self.q.put(1, "api", "", b"x"*64000, ("cursor", 1))
+        self.assertEqual(self.q.count(), 1)

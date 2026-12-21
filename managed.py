@@ -21,7 +21,7 @@ from pathlib import Path
 
 import yaml
 
-VERSION = "0.11.0"
+VERSION = "0.12.0"
 
 
 def capacity(value):
@@ -69,17 +69,22 @@ class Spool:
     def put(self, route, origin, env, raw, checkpoint=None):
         line = raw.decode(errors="replace").rstrip("\r\n")
         size = len(line.encode()) + len(origin.encode()) + len(env.encode()) + 64
-        with self.lock, self.db:
-            if checkpoint:
-                self.db.execute("INSERT OR REPLACE INTO state VALUES(?,?)",
-                                (checkpoint[0], json.dumps(checkpoint[1])))
-            if not line.strip():
-                return
-            if len(line.encode()) > 65536 or self.used + size > self.limit:
-                self.drop()
-                return
-            self.db.execute("INSERT INTO queue(route,origin,env,line,size,queued_at) VALUES(?,?,?,?,?,?)",
-                            (route, origin, env, line, size, int(time.time())))
+        with self.lock:
+            with self.db:
+                if (checkpoint and line.strip() and len(line.encode()) <= 65536
+                        and size <= self.limit < self.used + size):
+                    # Restart the reader at the last committed cursor on the next sync.
+                    raise BufferError("Spool at capacity")
+                if checkpoint:
+                    self.db.execute("INSERT OR REPLACE INTO state VALUES(?,?)",
+                                    (checkpoint[0], json.dumps(checkpoint[1])))
+                if not line.strip():
+                    return
+                if len(line.encode()) > 65536 or self.used + size > self.limit:
+                    self.drop()
+                    return
+                self.db.execute("INSERT INTO queue(route,origin,env,line,size,queued_at) VALUES(?,?,?,?,?,?)",
+                                (route, origin, env, line, size, int(time.time())))
             self.used += size
 
     def transition(self, topic, status, route=0, kind="agent", count=0):
@@ -142,32 +147,39 @@ class Spool:
             group.append(row)
         return group
 
-    def remove(self, rows, rejected=False):
-        with self.lock, self.db:
-            if rejected:
-                self.drop(len(rows))
-            self.db.executemany("DELETE FROM queue WHERE id=?", [(r[0],) for r in rows])
+    def remove(self, rows, rejected=False, route=None):
+        with self.lock:
+            with self.db:
+                if route is not None:
+                    self.db.execute("DELETE FROM state WHERE name=?", ("delivery:"+str(route),))
+                if rejected:
+                    self.drop(len(rows))
+                self.db.executemany("DELETE FROM queue WHERE id=?", [(r[0],) for r in rows])
+                replay = self.db.execute("SELECT value FROM state WHERE name='backlog'").fetchone()
+                if replay:
+                    high, sent = json.loads(replay[0])
+                    if not rejected:
+                        sent += sum(r[0] <= high for r in rows)
+                    if self.db.execute("SELECT 1 FROM queue WHERE id<=? LIMIT 1", (high,)).fetchone():
+                        self.db.execute("UPDATE state SET value=? WHERE name='backlog'", (json.dumps([high,sent]),))
+                    else:
+                        self.db.execute("DELETE FROM state WHERE name='backlog'")
+                        if sent:
+                            self.db.execute("INSERT INTO diagnostics VALUES(?,?,?,?,?,?)",
+                                            (secrets.token_hex(16), int(time.time()), 0, "agent", "drained", sent))
             self.used -= sum(r[4] for r in rows)
-            replay = self.db.execute("SELECT value FROM state WHERE name='backlog'").fetchone()
-            if replay:
-                high, sent = json.loads(replay[0])
-                if not rejected:
-                    sent += sum(r[0] <= high for r in rows)
-                if self.db.execute("SELECT 1 FROM queue WHERE id<=? LIMIT 1", (high,)).fetchone():
-                    self.db.execute("UPDATE state SET value=? WHERE name='backlog'", (json.dumps([high,sent]),))
-                else:
-                    self.db.execute("DELETE FROM state WHERE name='backlog'")
-                    if sent:
-                        self.db.execute("INSERT INTO diagnostics VALUES(?,?,?,?,?,?)",
-                                        (secrets.token_hex(16), int(time.time()), 0, "agent", "drained", sent))
 
     def retire(self, valid):
-        with self.lock, self.db:
-            for route, count, size in self.db.execute("SELECT route,count(*),sum(size) FROM queue GROUP BY route").fetchall():
-                if route not in valid:
-                    self.db.execute("DELETE FROM queue WHERE route=?", (route,))
-                    self.drop(count)
-                    self.used -= size
+        with self.lock:
+            removed = 0
+            with self.db:
+                for route, count, size in self.db.execute("SELECT route,count(*),sum(size) FROM queue GROUP BY route").fetchall():
+                    if route not in valid:
+                        self.db.execute("DELETE FROM queue WHERE route=?", (route,))
+                        self.db.execute("DELETE FROM state WHERE name=?", ("delivery:"+str(route),))
+                        self.drop(count)
+                        removed += size
+            self.used -= removed
 
 
 def discovered():
@@ -548,7 +560,7 @@ class Reader(threading.Thread):
                 self.follow_docker(key, saved, arg, *spec[2:])
             elif kind == "journald":
                 self.follow_journal(key, saved, arg)
-        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
+        except (BufferError, OSError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
             print("Source unavailable", kind, "route", route, type(error).__name__, file=sys.stderr)
         finally:
             self.close()
@@ -673,25 +685,35 @@ def send_request(client, token, path, payload, identity=None):
         client.request("POST", path, body, headers)
         response = client.getresponse()
         data = response.read(524288)
+        if response.status == 429:
+            return 429, {"split": response.getheader("X-Logivelle-Split") == "1"}
         return response.status, json.loads(data) if response.status in (200, 201) else {}
     finally:
         client.close()
 
 
 def deliver(client, key, spool, route, limit=50):
-    rows = spool.batch(route, limit)
+    name = "delivery:"+str(route)
+    pending = spool.get(name, None)
+    rows = spool.batch(route, pending["count"] if pending else limit)
     while rows:
+        if not pending:
+            pending = {"id": secrets.token_hex(16), "count": len(rows)}
+            spool.set(name, pending)
+        if len(rows) != pending["count"]:
+            raise RuntimeError("Incomplete pending delivery")
         status, result = post(client, key, "agents/%d/logs/batch" % route, {
-            "logs": [r[3] for r in rows], "origin": rows[0][1], "environment": rows[0][2] or None})
+            "delivery_id": pending["id"], "logs": [r[3] for r in rows], "origin": rows[0][1], "environment": rows[0][2] or None})
         if status == 201 and result.get("accepted", 0) + result.get("excluded", 0) == len(rows):
-            spool.remove(rows)
+            spool.remove(rows, route=route)
             spool.set("sent:"+str(route), int(time.time()))
             return
-        if status in (413, 422, 429) and len(rows) > 1:
+        if (status in (413, 422) or (status == 429 and result.get("split"))) and len(rows) > 1:
+            pending = None
             rows = rows[:len(rows)//2]
             continue
         if status in (413, 422):
-            spool.remove(rows, rejected=True)
+            spool.remove(rows, rejected=True, route=route)
             print("Invalid entry discarded", status, file=sys.stderr)
             return
         raise RuntimeError("Delivery delayed: HTTP %s" % status)
