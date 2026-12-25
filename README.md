@@ -16,7 +16,7 @@ On Debian or Ubuntu with Python 3.10+ and systemd, use a private directory. Down
 
     sudo apt-get install wget python3 python3-yaml python3-cryptography
     mkdir -m 700 logivelle-install && cd logivelle-install
-    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.14.0/install.sh
+    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.15.0/install.sh
     sh install.sh --prepare https://logs.example.org
     # In Bash, paste the agent key at the hidden prompt.
     (umask 077; read -rsp 'Agent key: ' key && printf '%s\n' "$key" > agent.key)
@@ -59,7 +59,7 @@ Download compose.yaml and config.example.yml, or build from a checkout. Save con
     docker compose up -d
     docker compose logs -f agent
 
-On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.14.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
+On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.15.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
 
 ### Docker discovery
 
@@ -223,7 +223,7 @@ Install PyYAML cryptography for managed mode or tests. Run python3 -m unittest.
 
 ## Signed enrollment and migration
 
-Upgrade Logivelle to 0.20.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.14.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
+Upgrade Logivelle to 0.20.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.15.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
 
 Existing lv_agent_ credentials continue in legacy bearer mode only on standard streams. To migrate, rotate the key of the **same host** in Administration → Agents, replace agent.key with the new lv_enroll_ token and restart within one hour. For systemd use sudoedit /etc/logivelle-agent/agent.key then sudo systemctl restart logivelle-agent. Preserve the file permissions. Rotation immediately invalidates the previous credential. For a fresh install use the enrollment token directly. Keep agent.key in place after enrollment as a stable local identifier.
 
@@ -267,3 +267,18 @@ The local queue retains the last 500 unacknowledged diagnostic transitions acros
 In **Administration → Agents** expand the host and inspect its history. Run a diagnostic on a mapped source for access checks. Use the suggested commands on the host after reviewing the permissions they grant. The buffer panel includes the oldest queued timestamp when known, losses since the previous acknowledgement and a rough forecast based on recent net growth. Entries queued before this upgrade have no timestamp.
 
 **Upgrading from 0.10.0**. A cursor could overwrite the in-memory sync credential and cause authentication failures. If remote updates are unavailable, rerun the new Linux installer in a fresh directory without --prepare, or recreate the Compose service with the new image. Keep the existing identity, bootstrap file and data volume. No key rotation is required for this fix.
+
+## Windows Event Log
+
+Standalone Windows 10/11 or Windows Server sender for **Application** or **System**. Use Python 3.10+, HTTPS and one standard API stream with the JSON parser per channel. This mode does not enroll as a Linux managed host or run remote updates. Download both files from the same release.
+
+```powershell
+$base = 'https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.15.0'
+Invoke-WebRequest "$base/agent.py" -OutFile agent.py
+Invoke-WebRequest "$base/windows_events.py" -OutFile windows_events.py
+$env:LOGIVELLE_URL = 'https://logs.example.org'
+$env:LOGIVELLE_KEY_FILE = 'C:\Logivelle\secrets\application.key'
+python C:\Logivelle\agent.py --windows-channel Application --state-dir C:\Logivelle\state
+```
+
+Save the files in C:\Logivelle. Use a dedicated account with Event Log Readers access, read-only access to the scripts and token, and write access only to the private state directory. Keep the stream key in the ACL-protected file. For startup, configure Task Scheduler to run the command at boot with the same environment variables set for that account, restart on failure and disallow overlapping instances. Use distinct state directories for different destinations. First launch starts at the end. On restart the sender reads after the last acknowledged record. The local Windows log provides retention during outages. Clearing or overwriting records can lose events and a crash before checkpointing can duplicate one. Only the provider, event metadata and up to twelve bounded data fields are forwarded. Review sensitive fields before enabling.

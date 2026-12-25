@@ -57,3 +57,9 @@ jobs:
           sudo ./install.sh
           systemctl is-active logivelle-agent
           sudo ./install.sh --cleanup
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: python -m unittest test_windows_events
+      - run: python -c "from windows_events import query; print(len(query('System')))"

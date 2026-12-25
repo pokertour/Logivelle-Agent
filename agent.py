@@ -78,6 +78,8 @@ def source(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--windows-channel", choices=["Application", "System"])
+    parser.add_argument("--state-dir")
     group.add_argument("--stdin", action="store_true")
     group.add_argument("--config", help="Managed YAML configuration")
     for option in ("file", "docker", "unit"):
@@ -100,6 +102,11 @@ def main():
             key = file.read().strip()
     if not key or not key.isascii() or not key.isprintable():
         parser.error("Set LOGIVELLE_KEY_FILE or LOGIVELLE_KEY")
+    if args.windows_channel:
+        if os.name != "nt" or not args.state_dir:
+            parser.error("Windows Event Log requires Windows and --state-dir")
+        from windows_events import follow
+        return follow(args.windows_channel, args.state_dir, lambda line: send(client, key, line))
     for raw in source(args):
         line = raw.decode(errors="replace").rstrip("\r\n")
         if not line.strip():

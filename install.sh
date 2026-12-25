@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")"
 umask 077
-base=https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.14.0
+base=https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.15.0
 cleanup() {
     unit=/etc/systemd/system/logivelle-agent.service
     code=/opt/logivelle-agent
@@ -72,8 +72,8 @@ command -v systemctl >/dev/null
 /usr/bin/python3 -c 'import sys,yaml,sqlite3,cryptography;assert sys.version_info >= (3,10)' || { echo "Install Python 3.10+ and python3-yaml python3-cryptography first"; exit 1; }
 fetch verifier.sh db680314346659cc430d3ec2476e3619ff7b4f2c2c1b1ce4107cd08ada9dca92
 fetch trusted-root.jsonl b751601b8a079b8cbacff365715fa4f4dd769f90aed105cf517debc3903fcd91
-fetch agent.py 55b989b95313ce3afbf179c91a6d7b4b4af5f49ac4b0e2b22b075be0b5e09d2e
-fetch managed.py c90b99edf6bebc8c8cba6f02eed4a6c0464228aed30e798c7cd0ba37006e1df6
+fetch agent.py c6f52e0db883e0fa789fe12e7e3224fbd0d316e5d4615fa8147c32d9841a9988
+fetch managed.py 862627377efb9f1e7f81606f0c444d675425602a9e8f1a88c1f707a2eb7dd95c
 fetch launcher.py 90b0a220bfb5bb30417c84ef3b2810c70c9eefb6e8662b54d6eae9fc60a89c68
 fetch logivelle-agent.service bd47f28ce039bb959ccee29390865b4ddcdb3271f436675b9619fc056ead0299
 fetch config.example.yml dc1807507d997e2e599cf9e9b89b2e4b7db11f20d121018840d638151b6d57af
