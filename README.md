@@ -16,7 +16,7 @@ On Debian or Ubuntu with Python 3.10+ and systemd, use a private directory. Down
 
     sudo apt-get install wget python3 python3-yaml python3-cryptography
     mkdir -m 700 logivelle-install && cd logivelle-install
-    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.13.0/install.sh
+    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.14.0/install.sh
     sh install.sh --prepare https://logs.example.org
     # In Bash, paste the agent key at the hidden prompt.
     (umask 077; read -rsp 'Agent key: ' key && printf '%s\n' "$key" > agent.key)
@@ -59,7 +59,7 @@ Download compose.yaml and config.example.yml, or build from a checkout. Save con
     docker compose up -d
     docker compose logs -f agent
 
-On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.13.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
+On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.14.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
 
 ### Docker discovery
 
@@ -223,7 +223,7 @@ Install PyYAML cryptography for managed mode or tests. Run python3 -m unittest.
 
 ## Signed enrollment and migration
 
-Upgrade Logivelle to 0.20.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.13.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
+Upgrade Logivelle to 0.20.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.14.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
 
 Existing lv_agent_ credentials continue in legacy bearer mode only on standard streams. To migrate, rotate the key of the **same host** in Administration → Agents, replace agent.key with the new lv_enroll_ token and restart within one hour. For systemd use sudoedit /etc/logivelle-agent/agent.key then sudo systemctl restart logivelle-agent. Preserve the file permissions. Rotation immediately invalidates the previous credential. For a fresh install use the enrollment token directly. Keep agent.key in place after enrollment as a stable local identifier.
 
@@ -257,6 +257,8 @@ Managed Agent 0.10+ saves the read position and queued record in one SQLite tran
 Pausing a route clears its checkpoint on synchronization. Replay depends on upstream retention, stable timestamps and available queue capacity. A full queue pauses checkpointed readers until a later sync. Keep enough history upstream for recovery. Oversized lines, lines larger than the entire buffer and UDP overflow can still be dropped. These checkpoints prevent replay duplicates at the reader. A lost HTTP acknowledgement can still cause delivery duplicates.
 
 ### Offline diagnostics and recovery
+
+Managed agent 0.14 shares a retry timer across routes when a network operation fails. Retries use randomized exponential delays capped at 60 seconds. A successful sync clears the delay. HTTP delivery rejections retain per-route retries. Collection continues within the configured disk buffer. Keep the queue volume across upgrades.
 
 Upgrade [Logivelle](https://github.com/pokertour/Logivelle) to 0.20.0 and the managed agent to 0.13.0. A previously enrolled agent uses cached settings, stream bindings and reader positions after a disconnected restart. A first installation needs a successful sync. A 401 or 403 stops collection and clears cached bindings until access is restored.
 

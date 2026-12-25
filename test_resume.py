@@ -144,3 +144,17 @@ class ResumeTest(unittest.TestCase):
         self.wait(lambda:any(line.endswith(": second-marker") for line in self.lines()))
         self.stop(worker)
         self.assertEqual(sum(line.endswith(": first-marker") for line in self.lines()), 1)
+
+class GateTest(unittest.TestCase):
+    @patch("managed.secrets.randbelow", return_value=0)
+    @patch("managed.time.monotonic", return_value=10)
+    def test_bounded_delay_and_recovery(self, clock, random):
+        from managed import DeliveryGate
+        gate = DeliveryGate()
+        self.assertTrue(gate.ready())
+        self.assertEqual([gate.failed() for _ in range(7)], [1, 2, 4, 8, 16, 30, 30])
+        self.assertFalse(gate.ready())
+        clock.return_value = 40
+        self.assertTrue(gate.ready())
+        gate.connected()
+        self.assertEqual(gate.failed(), 1)

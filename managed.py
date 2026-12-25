@@ -21,7 +21,7 @@ from pathlib import Path
 
 import yaml
 
-VERSION = "0.13.0"
+VERSION = "0.14.0"
 
 
 def capacity(value):
@@ -823,6 +823,26 @@ def deliver(client, key, spool, route, limit=50):
         raise RuntimeError("Delivery delayed: HTTP %s" % status)
 
 
+class DeliveryGate:
+    """Share transport failures across routes. Keep HTTP rejections route-local."""
+    def __init__(self):
+        self.until = 0
+        self.failures = 0
+
+    def failed(self):
+        self.failures = min(6, self.failures + 1)
+        ceiling = min(60, 2 ** self.failures)
+        delay = ceiling // 2 + secrets.randbelow(ceiling // 2 + 1)
+        self.until = time.monotonic() + delay
+        return delay
+
+    def ready(self):
+        return time.monotonic() >= self.until
+
+    def connected(self):
+        self.until = self.failures = 0
+
+
 def run(path, endpoint):
     os.umask(0o077)
     config = central_sources(yaml.safe_load(Path(path).read_text()))
@@ -864,6 +884,7 @@ def run(path, endpoint):
     print("Logivelle Agent", VERSION, "starting managed collection", file=sys.stderr)
     healthy_syncs = 0
     known_result = None
+    gate = DeliveryGate()
     next_sync = 0
     stopped = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -945,6 +966,7 @@ def run(path, endpoint):
                         "sources": sorted({s[0] for s in sources} | {c["source"] for c in catalog})[:1000],
                         "queued": spool.count(), "dropped": spool.get("dropped", 0)})
                     if status == 200:
+                        gate.connected()
                         if spool.get("agent", result["agent"]) != result["agent"]:
                             sys.exit("This spool belongs to another agent")
                         if len(rules)>200:
@@ -980,6 +1002,8 @@ def run(path, endpoint):
                         print("Sync HTTP", status, file=sys.stderr)
                 except Exception as error:
                     spool.transition("connection", "offline")
+                    if isinstance(error, OSError):
+                        gate.failed()
                     print("Sync delayed", type(error).__name__, file=sys.stderr)
                 first_sync = False
                 fallback = settings.current["values"]["environment"]
@@ -1005,11 +1029,17 @@ def run(path, endpoint):
                     readers[identity] = Reader(spool, identity)
                     readers[identity].start()
             for route in routes.values():
+                if not gate.ready():
+                    break
                 if stopped.is_set() or time.monotonic() < retry.get(route, 0):
                     continue
                 try:
                     deliver(client, key, spool, route, settings.current["values"]["batch"])
                     retry.pop(route, None)
+                except OSError as error:
+                    delay = gate.failed()
+                    print("Transport unavailable, retrying delivery in", delay, "s", type(error).__name__, file=sys.stderr)
+                    break
                 except Exception as error:
                     print("Retrying route", route, type(error).__name__, file=sys.stderr)
                     retry[route] = time.monotonic()+30
