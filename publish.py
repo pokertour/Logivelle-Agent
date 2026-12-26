@@ -12,6 +12,7 @@ def package(output):
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.write("agent.py", "__main__.py")
         archive.write("managed.py")
+        archive.write("LICENSE")
         archive.writestr("VERSION", VERSION)
 
 

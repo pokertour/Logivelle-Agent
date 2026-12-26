@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")"
 umask 077
-base=https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.15.0
+base=https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.15.1
 cleanup() {
     unit=/etc/systemd/system/logivelle-agent.service
     code=/opt/logivelle-agent
@@ -22,7 +22,7 @@ cleanup() {
         exit 1
     fi
     systemctl daemon-reload
-    rm -f -- "$code/agent.py" "$code/managed.py" "$code/launcher.py" "$code/gh" "$code/trusted-root.jsonl"
+    rm -f -- "$code/LICENSE" "$code/agent.py" "$code/managed.py" "$code/launcher.py" "$code/gh" "$code/trusted-root.jsonl"
     if [ -d "$code" ]; then
         rmdir "$code" 2>/dev/null || echo "Additional files kept in $code"
     fi
@@ -72,8 +72,9 @@ command -v systemctl >/dev/null
 /usr/bin/python3 -c 'import sys,yaml,sqlite3,cryptography;assert sys.version_info >= (3,10)' || { echo "Install Python 3.10+ and python3-yaml python3-cryptography first"; exit 1; }
 fetch verifier.sh db680314346659cc430d3ec2476e3619ff7b4f2c2c1b1ce4107cd08ada9dca92
 fetch trusted-root.jsonl b751601b8a079b8cbacff365715fa4f4dd769f90aed105cf517debc3903fcd91
+fetch LICENSE b5439584b8c691e19558612eeab29d82a790e42dcd6d0a38ff5e982b771d9e17
 fetch agent.py c6f52e0db883e0fa789fe12e7e3224fbd0d316e5d4615fa8147c32d9841a9988
-fetch managed.py 862627377efb9f1e7f81606f0c444d675425602a9e8f1a88c1f707a2eb7dd95c
+fetch managed.py ad399b527ae8f4e6998641f8fd9e95f56aa542c9ba5eb14f88e1b1e7ad7c64b1
 fetch launcher.py 90b0a220bfb5bb30417c84ef3b2810c70c9eefb6e8662b54d6eae9fc60a89c68
 fetch logivelle-agent.service bd47f28ce039bb959ccee29390865b4ddcdb3271f436675b9619fc056ead0299
 fetch config.example.yml dc1807507d997e2e599cf9e9b89b2e4b7db11f20d121018840d638151b6d57af
@@ -98,7 +99,7 @@ getent group "$name" >/dev/null || groupadd --system "$name"
 id "$name" >/dev/null 2>&1 || useradd --system -g "$name" --home-dir /var/lib/$name --shell /usr/sbin/nologin "$name"
 install -d -m 755 /opt/$name
 install -m 755 "$tmp/gh" /opt/$name/gh
-install -m 644 "$tmp/trusted-root.jsonl" "$tmp/agent.py" "$tmp/managed.py" "$tmp/launcher.py" /opt/$name/
+install -m 644 "$tmp/LICENSE" "$tmp/trusted-root.jsonl" "$tmp/agent.py" "$tmp/managed.py" "$tmp/launcher.py" /opt/$name/
 install -d -m 750 -g "$name" /etc/$name
 for file in config.yml agent.key; do
     if test -f "$file"; then
