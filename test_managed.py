@@ -275,3 +275,24 @@ class ResilienceTest(unittest.TestCase):
         self.q.db.execute("PRAGMA max_page_count=10000")
         self.q.put(1, "api", "", b"x"*64000, ("cursor", 1))
         self.assertEqual(self.q.count(), 1)
+
+class PreviewTest(unittest.TestCase):
+    def test_only_local_metadata_is_returned(self):
+        from managed import preview
+        from pathlib import Path
+        import json
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "app.log"
+            path.write_text('skip\n[2026-01-01] prod.ERROR: secret\n{"message":"secret"}\nINFO:test:secret\n')
+            spec = ("file", str(path))
+            inputs = [(name, "", "", spec) for name in ("local", "file:test")]
+            request = dict(id="a"*32, source="file:test")
+            catalog = [dict(source="file:test")]
+            response = preview(request, inputs, catalog, [dict(source="local")])
+            self.assertTrue(response["duplicate"])
+            self.assertEqual([x["format"] for x in response["lines"]], ["laravel","json","python"])
+            self.assertNotIn("secret", json.dumps(response))
+            self.assertEqual(preview(request, inputs, [], [])["status"], "missing")
+            path.unlink()
+            path.symlink_to("/dev/null")
+            self.assertNotEqual(preview(request, inputs, catalog, [])["status"], "ok")

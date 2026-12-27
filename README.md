@@ -18,7 +18,7 @@ On Debian or Ubuntu with Python 3.10+ and systemd, use a private directory. Down
 
     sudo apt-get install wget python3 python3-yaml python3-cryptography
     mkdir -m 700 logivelle-install && cd logivelle-install
-    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.15.1/install.sh
+    wget -O install.sh https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.16.0/install.sh
     sh install.sh --prepare https://logs.example.org
     # In Bash, paste the agent key at the hidden prompt.
     (umask 077; read -rsp 'Agent key: ' key && printf '%s\n' "$key" > agent.key)
@@ -61,7 +61,7 @@ Download compose.yaml and config.example.yml, or build from a checkout. Save con
     docker compose up -d
     docker compose logs -f agent
 
-On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.15.1, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
+On rootless Docker, use the mapped host IDs for container UID 10001. The image is published on [GHCR](https://github.com/users/pokertour/packages/container/package/logivelle-agent) as v0.16.0, latest and sha-<commit>. Private packages require docker login ghcr.io with read:packages. Compose uses restart: unless-stopped and a persistent queue volume. Docker itself must start at boot. Avoid docker compose down -v if pending logs matter.
 
 ### Docker discovery
 
@@ -225,7 +225,7 @@ Install PyYAML cryptography for managed mode or tests. Run python3 -m unittest.
 
 ## Signed enrollment and migration
 
-Upgrade Logivelle to 0.20.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.15.1 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
+Upgrade Logivelle to 0.20.0 first. Install the 0.6.0 supervisor manually once with python3-cryptography, or recreate the Docker container using v0.16.0 and the same persistent data volume. Keep the existing configuration and queue. Older supervisors cannot install this generation remotely.
 
 Existing lv_agent_ credentials continue in legacy bearer mode only on standard streams. To migrate, rotate the key of the **same host** in Administration → Agents, replace agent.key with the new lv_enroll_ token and restart within one hour. For systemd use sudoedit /etc/logivelle-agent/agent.key then sudo systemctl restart logivelle-agent. Preserve the file permissions. Rotation immediately invalidates the previous credential. For a fresh install use the enrollment token directly. Keep agent.key in place after enrollment as a stable local identifier.
 
@@ -275,7 +275,7 @@ In **Administration → Agents** expand the host and inspect its history. Run a 
 Standalone Windows 10/11 or Windows Server sender for **Application** or **System**. Use Python 3.10+, HTTPS and one standard API stream with the JSON parser per channel. This mode does not enroll as a Linux managed host or run remote updates. Download both files from the same release.
 
 ```powershell
-$base = 'https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.15.1'
+$base = 'https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.16.0'
 Invoke-WebRequest "$base/agent.py" -OutFile agent.py
 Invoke-WebRequest "$base/windows_events.py" -OutFile windows_events.py
 $env:LOGIVELLE_URL = 'https://logs.example.org'
@@ -288,3 +288,11 @@ Save the files in C:\Logivelle. Use a dedicated account with Event Log Readers a
 ## License
 
 The original code and documentation are available under the [MIT License](LICENSE). Keep the copyright and permission notice with copies or substantial portions of the software. Third-party components retain their own licenses. See the [Logivelle name and logo policy](https://github.com/pokertour/Logivelle/blob/main/TRADEMARKS.md).
+
+## Source check before association
+
+Use Logivelle 0.47 or newer and managed agent 0.16 or newer. In **Administration → Agents**, expand the host, select **Associate**, then **Check source and preview**. Only an instance administrator can request a check. Allow one normal sync plus a short return sync. A pending request expires after two minutes. One check per host can be outstanding.
+
+The host resolves an exact local inventory alias, checks readability and samples up to three lines within a 16 KiB limit from a regular file, a Docker container or a systemd unit. No arbitrary path or command is accepted. Only format, severity, byte counts and diagnostic flags are returned. This does not move a cursor, enroll a source or send message text. A duplicate warning identifies another configured route to the same local input specification. It cannot recognize a second host or a copy of the same log in another file.
+
+File discovery checks approved patterns each sync. A new matching readable file appears without a restart. Check the service account's read and directory traversal permissions, Docker endpoint and journal group if a source is missing. Image and filename suggestions are hints. Confirm the application, parser and destination before enabling collection.

@@ -21,7 +21,7 @@ from pathlib import Path
 
 import yaml
 
-VERSION = "0.15.1"
+VERSION = "0.16.0"
 
 
 def capacity(value):
@@ -696,6 +696,83 @@ def probe(spec):
     return None
 
 
+def line_shape(line):
+    """Classify locally. Never include a substring from an unassigned input."""
+    text = line.decode("utf8", errors="replace").strip()
+    fmt = "text"
+    if text.startswith(("{", "[")):
+        try:
+            event = json.loads(text)
+            if isinstance(event, dict):
+                fmt = "docker" if {"log", "stream", "time"} <= event.keys() else "json"
+        except (ValueError, RecursionError):
+            if re.match(r"^\[[^]]+\] [\w-]+\.\w+:", text):
+                fmt = "laravel"
+    elif re.match(r'^\S+ \S+ \S+ \[[^]]+\] "[^"]+" \d{3} ', text):
+        fmt = "nginx"
+    elif re.match(r"^(DEBUG|INFO|WARNING|ERROR|CRITICAL):[^:]+:", text):
+        fmt = "python"
+    elif re.match(r"^\w{3} +\d+ \d\d:\d\d:\d\d ", text):
+        fmt = "syslog"
+    level = re.search(r"\b(debug|info|notice|warn|warning|error|critical|fatal)\b", text, re.I | re.ASCII)
+    return dict(format=fmt, level=level.group(1).lower() if level else "unknown", bytes=len(line))
+
+
+def sample_lines(spec):
+    kind, arg = spec[:2]
+    if kind == "file":
+        with os.fdopen(log_fd(arg), "rb") as stream:
+            start = max(0, stream.seek(0, 2)-16384)
+            stream.seek(start)
+            lines = stream.read(16384).splitlines()
+            return (lines[1:] if start else lines)[-3:]
+    cmd = (["docker", "logs", "--tail", "3", "--", arg] if kind == "docker" else
+           ["journalctl", "--no-pager", "-q", "--lines=3", "-o", "short", "--unit", arg])
+    import selectors
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT if kind == "docker" else subprocess.DEVNULL) as proc:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                end = time.monotonic()+4
+                buf = bytearray()
+                while selector.select(max(0, end-time.monotonic())):
+                    chunk = os.read(proc.stdout.fileno(), 4096)
+                    if not chunk:
+                        if proc.wait(timeout=1):
+                            raise OSError("source unavailable")
+                        return buf.splitlines()[-3:]
+                    buf.extend(chunk)
+                    if len(buf) > 16384 or time.monotonic() >= end:
+                        break
+                raise OSError("preview limit")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def preview(request, sources, catalog, rules):
+    if not isinstance(request, dict) or not re.fullmatch("[a-f0-9]{32}", str(request.get("id", ""))):
+        return None
+    alias = request.get("source")
+    result = dict(id=request["id"], status="missing", duplicate=False, lines=[])
+    if not any(row["source"] == alias for row in catalog):
+        return result
+    matches = [item[3] for item in sources if item[0] == alias]
+    if len(matches) != 1 or matches[0][0] not in ("file", "docker", "journald"):
+        return result
+    spec = matches[0]
+    routed = {r["source"] for r in rules}
+    result["duplicate"] = any(item[0] in routed and item[3] == spec for item in sources)
+    result["status"] = probe(spec) or "ok"
+    if result["status"] == "ok":
+        try:
+            result["lines"] = [line_shape(line) for line in sample_lines(spec)]
+        except (OSError, subprocess.SubprocessError):
+            result["status"] = "unavailable"
+    return result
+
+
 class Identity:
     def __init__(self, token, directory):
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -877,6 +954,7 @@ def run(path, endpoint):
     readers, retry, generations, rules = {}, {}, {}, spool.get("last_rules", [])
     runtime = Path(os.environ["LV_RUNTIME"]) if os.getenv("LV_RUNTIME") else None
     trial = int(os.getenv("LV_TRIAL", "0"))
+    pending_preview = None
     probes = {}
     diagnostics = {}
     last_status = {}
@@ -960,7 +1038,7 @@ def run(path, endpoint):
                     spool.transition("buffer", "critical" if percent >= 90 else "warning" if percent >= 75 else "normal")
                     report = spool.snapshot()
                     status, result = post(client, key, "agents/sync", {
-                        "diagnostics": report,
+                        "diagnostics": report, **({"preview": pending_preview} if pending_preview else {}),
                         "runtime_settings": settings.report(), "discovery": settings.discovery, "health":health, "result":known_result, "updater":os.getenv("LV_UPDATER")=="1",
                         "version": VERSION, "catalog": catalog[:1000],
                         "sources": sorted({s[0] for s in sources} | {c["source"] for c in catalog})[:1000],
@@ -980,6 +1058,9 @@ def run(path, endpoint):
                         if not rules and result["routes"]:
                             print("Connected, received", len(result["routes"]), "routes", file=sys.stderr)
                         rules = result["routes"]
+                        pending_preview = preview(result.get("preview"), sources, catalog, rules)
+                        if pending_preview:
+                            next_sync = time.monotonic() + 1
                         job = result.get("job")
                         if runtime and job and job["id"] != (known_result or {}).get("id") and job["id"] != trial:
                             (runtime/"request.json").write_text(json.dumps(job))
