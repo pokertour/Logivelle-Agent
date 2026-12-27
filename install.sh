@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")"
 umask 077
-base=https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.16.0
+base=https://raw.githubusercontent.com/pokertour/Logivelle-Agent/v0.16.1
 cleanup() {
     unit=/etc/systemd/system/logivelle-agent.service
     code=/opt/logivelle-agent
@@ -74,7 +74,7 @@ fetch verifier.sh db680314346659cc430d3ec2476e3619ff7b4f2c2c1b1ce4107cd08ada9dca
 fetch trusted-root.jsonl b751601b8a079b8cbacff365715fa4f4dd769f90aed105cf517debc3903fcd91
 fetch LICENSE b5439584b8c691e19558612eeab29d82a790e42dcd6d0a38ff5e982b771d9e17
 fetch agent.py c6f52e0db883e0fa789fe12e7e3224fbd0d316e5d4615fa8147c32d9841a9988
-fetch managed.py ad399b527ae8f4e6998641f8fd9e95f56aa542c9ba5eb14f88e1b1e7ad7c64b1
+fetch managed.py eff0a7ee3d364dcc4738a5f5be938352b3399653e7e8ebe784b70a07f479f757
 fetch launcher.py 90b0a220bfb5bb30417c84ef3b2810c70c9eefb6e8662b54d6eae9fc60a89c68
 fetch logivelle-agent.service bd47f28ce039bb959ccee29390865b4ddcdb3271f436675b9619fc056ead0299
 fetch config.example.yml dc1807507d997e2e599cf9e9b89b2e4b7db11f20d121018840d638151b6d57af
